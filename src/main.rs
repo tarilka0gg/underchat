@@ -504,6 +504,10 @@ struct Find {
 
 struct App {
     chats: Vec<Chat>,
+    /// Chats came or changed since the list was sorted: the chat that was
+    /// selected then (account, id). Sorting once for a run of them, not for
+    /// each: hundreds come at the start.
+    unsorted: Option<Option<(String, String)>>,
     tab: usize,
     /// Index into `visible()`.
     sel: usize,
@@ -1587,6 +1591,9 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if ev.body.as_ref().is_none_or(|b| b["ev"] != "chat") {
+            self.settle();
+        }
         let id = ev.account;
         if id.is_empty() {
             // the hub went away (replaced after an install): join the new one
@@ -1641,12 +1648,7 @@ impl App {
                 }
             }
             Some("auth") => self.on_auth(&id, &body),
-            Some("chat") => {
-                self.on_chat(&id, &body);
-                if matches!(self.screen, Screen::Chats) {
-                    self.prefetch_near();
-                }
-            }
+            Some("chat") => self.on_chat(&id, &body),
             Some("message") => self.on_message(&id, &body),
             Some("history_done") => self.on_history_done(&id, &body),
             Some("stickers") => {
@@ -4048,7 +4050,10 @@ impl App {
     /// Keep the chat list sorted (highest order first) and the selection on
     /// the same chat.
     fn resort(&mut self) {
-        let picked = self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone()));
+        let picked = match self.unsorted.take() {
+            Some(before) => before,
+            None => self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone())),
+        };
         // a chat with a call going on is as new as it gets
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let live: HashSet<(String, String)> = self.chats.iter().filter(|c| self.call_is_on(c)).map(|c| (c.account.clone(), c.id.clone())).collect();
@@ -4069,8 +4074,21 @@ impl App {
         }
     }
 
+    /// Sort the list when chats came, and load what is near the selection.
+    fn settle(&mut self) {
+        if self.unsorted.is_some() {
+            self.resort();
+            if matches!(self.screen, Screen::Chats) {
+                self.prefetch_near();
+            }
+        }
+    }
+
     fn on_chat(&mut self, account: &str, body: &Value) {
         let Some(id) = body["id"].as_str() else { return };
+        if self.unsorted.is_none() {
+            self.unsorted = Some(self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone())));
+        }
         let Some(net) = self.accounts.iter().find(|a| a.id == account).map(|a| a.net) else { return };
         let last = body.get("last").filter(|l| l.is_object()).map(msg_from);
         let ci = match self.find_chat(account, id) {
@@ -4110,7 +4128,6 @@ impl App {
         c.threads = body["threads"].as_bool().unwrap_or(false);
         c.channel = body["channel"].as_bool().unwrap_or(false);
         c.voice = body["voice"].as_bool().unwrap_or(false);
-        self.resort();
     }
 
     fn on_message(&mut self, account: &str, body: &Value) {
@@ -6113,6 +6130,7 @@ fn main() -> io::Result<()> {
     let screen = if accounts.is_empty() { Screen::Accounts(0, false) } else { Screen::Chats };
     let mut app = App {
         chats: Vec::new(),
+        unsorted: None,
         tab: 0,
         sel: 0,
         focus: Focus::List,
@@ -6276,6 +6294,7 @@ fn main() -> io::Result<()> {
             app.on_event(ev);
             dirty = true;
         }
+        app.settle();
         if dirty {
             app.follow_chat();
             app.read_open();
