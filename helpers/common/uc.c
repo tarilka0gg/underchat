@@ -11,7 +11,8 @@
 static pthread_mutex_t out_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void uc_emit_doc(yyjson_mut_doc *doc) {
-    char *s = yyjson_mut_write(doc, 0, NULL);
+    /* text cut in the middle of a character must not cost the whole event */
+    char *s = yyjson_mut_write(doc, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
     if (s) {
         pthread_mutex_lock(&out_mu);
         fputs(s, stdout);
@@ -45,6 +46,7 @@ void uc_error(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    uc_trim_cut(buf);
     fprintf(stderr, "error: %s\n", buf);
     uc_emit("error", "text", buf, NULL);
 }
@@ -65,6 +67,15 @@ yyjson_doc *uc_read_cmd(void) {
 const char *uc_str(yyjson_val *obj, const char *key) {
     yyjson_val *v = yyjson_obj_get(obj, key);
     return yyjson_is_str(v) ? yyjson_get_str(v) : NULL;
+}
+
+void uc_trim_cut(char *s) {
+    size_t n = strlen(s), i = n;
+    while (i && n - i < 3 && ((unsigned char)s[i - 1] & 0xc0) == 0x80) i--;
+    if (!i) return;
+    unsigned char c = (unsigned char)s[i - 1];
+    size_t want = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+    if (n - (i - 1) < want) s[i - 1] = 0;
 }
 
 int uc_mkdirs(const char *path) {

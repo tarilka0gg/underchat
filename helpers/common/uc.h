@@ -13,6 +13,9 @@ void uc_emit_doc(yyjson_mut_doc *doc);
 /* Read one stdin line as JSON; NULL on EOF. Caller frees with yyjson_doc_free. */
 yyjson_doc *uc_read_cmd(void);
 const char *uc_str(yyjson_val *obj, const char *key);
+/* Drop a character cut in half at the end of `s` (UTF-8 that didn't fit its
+ * buffer), in place. */
+void uc_trim_cut(char *s);
 /* mkdir -p with mode 0700 */
 int uc_mkdirs(const char *path);
 #endif

@@ -115,6 +115,7 @@ static void user_set(yyjson_val *u) {
     const char *f = uc_str(u, "first_name"), *l = uc_str(u, "last_name");
     char name[256];
     snprintf(name, sizeof name, "%s%s%s", f ? f : "", (l && *l) ? " " : "", (l && *l) ? l : "");
+    uc_trim_cut(name);
     int64_t photo = small_photo(yyjson_obj_get(u, "profile_photo"));
     const char *un = yyjson_get_str(yyjson_arr_get(yyjson_obj_get(yyjson_obj_get(u, "usernames"), "active_usernames"), 0));
     yyjson_val *ty = yyjson_obj_get(u, "type");
@@ -144,10 +145,15 @@ typedef struct { char *buf; size_t cap, len; bool glue; } out_t;
 static void put(out_t *o, const char *s) {
     if (!s || o->cap == 0) return;
     size_t n = strlen(s);
-    if (o->len + n >= o->cap) n = o->cap - 1 - o->len;
+    bool cut = o->len + n >= o->cap;
+    if (cut) n = o->cap - 1 - o->len;
     memcpy(o->buf + o->len, s, n);
     o->len += n;
     o->buf[o->len] = 0;
+    if (cut) {
+        uc_trim_cut(o->buf + o->len - n);
+        o->len += strlen(o->buf + o->len - n) - n;
+    }
 }
 
 /* A line break, unless the text is empty or already ends a line. */
@@ -265,6 +271,7 @@ static size_t fit_piece(const char *s, int width, int *used) {
         size_t len = 1;
         unsigned char c = (unsigned char)s[end];
         if (c >= 0xf0) len = 4; else if (c >= 0xe0) len = 3; else if (c >= 0xc0) len = 2;
+        len = strnlen(s + end, len);
         int cw = text_width(s + end, len);
         if (s[end] == ' ') { last_space = end; at_space = w; }
         if (w + cw > width && end > 0) {
@@ -291,6 +298,8 @@ static int wrap_cell(const char *s, int width, char lines[][256], int cols[], in
         if (len >= 256) len = 255;
         memcpy(lines[n], s, len);
         lines[n][len] = 0;
+        uc_trim_cut(lines[n]);
+        len = strlen(lines[n]);
         /* no spaces at the end */
         while (len && lines[n][len - 1] == ' ') lines[n][--len] = 0;
         cols[n] = text_width(lines[n], len);
@@ -706,6 +715,7 @@ static void set_last(chat_t *c, yyjson_val *msg) {
     if (!msg || yyjson_is_null(msg)) return;
     char text[4096];
     content_text(yyjson_obj_get(msg, "content"), text, sizeof text);
+    uc_trim_cut(text);
     preview_plain(text);
     set_str(&c->last_text, text);
     set_str(&c->last_from, sender(msg));
@@ -1058,17 +1068,19 @@ static void add_poll(yyjson_mut_doc *d, yyjson_mut_val *o, yyjson_val *msg) {
 }
 
 void tg_cmd_vote(int64_t chat, int64_t msg, yyjson_val *options) {
-    char req[600];
-    int n = snprintf(req, sizeof req, "{\"@type\":\"setPollAnswer\",\"@extra\":\"vote\",\"chat_id\":%" PRId64 ",\"message_id\":%" PRId64 ",\"option_ids\":[", chat, msg);
+    size_t cap = 200 + 24 * yyjson_arr_size(options);
+    char *req = malloc(cap);
+    int n = snprintf(req, cap, "{\"@type\":\"setPollAnswer\",\"@extra\":\"vote\",\"chat_id\":%" PRId64 ",\"message_id\":%" PRId64 ",\"option_ids\":[", chat, msg);
     size_t i, k;
     yyjson_val *v;
     yyjson_arr_foreach(options, i, k, v) {
         const char *sv = yyjson_get_str(v);
         long long o = sv ? strtoll(sv, NULL, 10) : yyjson_get_sint(v);
-        n += snprintf(req + n, sizeof req - n, "%s%lld", i ? "," : "", o);
+        n += snprintf(req + n, cap - n, "%s%lld", i ? "," : "", o);
     }
-    snprintf(req + n, sizeof req - n, "]}");
+    snprintf(req + n, cap - n, "]}");
     td_send(tg_client, req);
+    free(req);
 }
 
 /* `context`: fetched only because another message replies to it; the UI
@@ -1093,6 +1105,7 @@ static int32_t msg_topic(yyjson_val *msg) {
 static void emit_message_as(yyjson_val *msg, const char *replaces, bool context) {
     char text[16384], id[32], chat[48];
     content_text(yyjson_obj_get(msg, "content"), text, sizeof text);
+    uc_trim_cut(text);
     snprintf(id, sizeof id, "%" PRId64, int64_of(yyjson_obj_get(msg, "id")));
     int64_t cid = int64_of(yyjson_obj_get(msg, "chat_id"));
     int32_t topic = msg_topic(msg);
@@ -1981,6 +1994,7 @@ static void ask_inline(const char *uichat, const char *bot, int64_t bot_id, cons
     yyjson_mut_obj_add_strcpy(d, q, "offset", offset);
     char qo[600];
     snprintf(qo, sizeof qo, "%s%s%s", query, *offset ? "\t" : "", offset);
+    uc_trim_cut(qo);
     send_req(d, q, extra_of("inr", uichat, bot, qo));
 }
 
