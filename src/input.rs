@@ -109,7 +109,7 @@ pub fn keys(timeout: Duration) -> Vec<Key> {
         let (keys, used) = decode_some(&rest);
         out.extend(keys);
         rest.drain(..used);
-        let wait = if rest.starts_with(PASTE_START) { PASTE_WAIT } else { KEY_WAIT };
+        let wait = if rest.starts_with(PASTE_START) || rest.starts_with(GRAPHICS) { PASTE_WAIT } else { KEY_WAIT };
         if rest.is_empty() || rest.len() > PASTE_MAX || !ready(wait) {
             break;
         }
@@ -122,12 +122,17 @@ pub fn keys(timeout: Duration) -> Vec<Key> {
 
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+/// The terminal's answer about pictures, up to `ESC \`: one that comes after
+/// the probe gave up (a slow ssh line) is no typing.
+const GRAPHICS: &[u8] = b"\x1b_G";
+const GRAPHICS_END: &[u8] = b"\x1b\\";
 
 /// The end of `b` that is only the beginning of something: where it starts.
 fn unfinished(b: &[u8]) -> bool {
     match b {
         _ if b.starts_with(PASTE_START) => !b.windows(PASTE_END.len()).any(|w| w == PASTE_END),
-        [0x1b, b'[' | b'O'] => true,
+        _ if b.starts_with(GRAPHICS) => !b.windows(GRAPHICS_END.len()).any(|w| w == GRAPHICS_END),
+        [0x1b, b'[' | b'O' | b'_'] => true,
         [0x1b, b'[', rest @ ..] => !rest.iter().any(|c| (0x40..=0x7e).contains(c)),
         [c @ 0xc0..=0xf7, rest @ ..] => {
             let more = if *c >= 0xf0 { 3 } else { 1 + usize::from(*c >= 0xe0) };
@@ -163,6 +168,9 @@ fn decode_one(b: &[u8], keys: &mut Vec<Key>) -> usize {
         let end = rest.windows(PASTE_END.len()).position(|w| w == PASTE_END).unwrap_or(rest.len());
         keys.push(Key::Paste(String::from_utf8_lossy(&rest[..end]).replace("\r\n", "\n").replace('\r', "\n")));
         return (PASTE_START.len() + end + PASTE_END.len()).min(b.len());
+    }
+    if b.starts_with(GRAPHICS) {
+        return b.windows(GRAPHICS_END.len()).position(|w| w == GRAPHICS_END).map_or(b.len(), |e| e + GRAPHICS_END.len());
     }
     let (key, used) = match b {
         [0x1b, b'[', b'A', ..] => (Some(Key::Up), 3),
@@ -277,6 +285,20 @@ mod tests {
         }
         // bytes that never become a letter don't hold up what follows
         assert_eq!(decode_some(b"\xc3a"), (vec![Key::Char('a')], 2));
+    }
+
+    #[test]
+    fn late_answers_of_the_terminal_are_no_typing() {
+        let late = b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;ENOENT:q\x1b\\\x1b[6;40;20t\x1b[?62;4cq";
+        assert_eq!(decode(late), vec![Key::Char('q')]);
+        for cut in 0..late.len() {
+            if late[..cut].ends_with(b"\x1b") && !late[..cut - 1].ends_with(b"q") && late[cut] != b'\\' {
+                continue; // Esc itself
+            }
+            let (keys, used) = decode_some(&late[..cut]);
+            assert_eq!(keys, vec![], "{cut}");
+            assert_eq!(decode(&late[used..]), vec![Key::Char('q')], "{cut}");
+        }
     }
 
     #[test]

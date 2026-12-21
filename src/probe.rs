@@ -17,8 +17,16 @@ pub struct Graphics {
 fn wait_input(timeout: Duration) -> bool {
     let stdin = io::stdin();
     let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-    let timeout = Timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
-    matches!(poll(&mut fds, Some(&timeout)), Ok(n) if n > 0)
+    let end = Instant::now() + timeout;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let left = Timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ };
+        match poll(&mut fds, Some(&left)) {
+            // (a changed window size, SIGWINCH, doesn't end the wait)
+            Err(rustix::io::Errno::INTR) => {}
+            ready => return matches!(ready, Ok(n) if n > 0),
+        }
+    }
 }
 
 fn read_some(buf: &mut Vec<u8>) {
@@ -46,10 +54,18 @@ pub fn probe() -> Graphics {
     let name = format!("/underchat-probe-{}", std::process::id());
     let shm = shm_probe_object(&name);
     let mut query = Vec::new();
+    // tmux takes the questions about pictures for a new pane title: keep its own
+    let tmux = std::env::var_os("TMUX").is_some();
+    if tmux {
+        query.extend_from_slice(b"\x1b[22;2t");
+    }
     query.extend_from_slice(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     if shm {
         use base64::Engine;
         let _ = write!(query, "\x1b_Gi=32,s=1,v=1,a=q,t=s,f=24;{}\x1b\\", base64::engine::general_purpose::STANDARD.encode(&name));
+    }
+    if tmux {
+        query.extend_from_slice(b"\x1b[23;2t");
     }
     query.extend_from_slice(b"\x1b[16t\x1b[c");
     let mut replies = Vec::new();
@@ -114,19 +130,19 @@ fn parse(r: &[u8]) -> Graphics {
         (true, false) => Some(Transfer::Zlib),
         _ => None,
     };
-    // CSI 6 ; height ; width t
+    // CSI 6 ; height ; width t (an answer to an earlier program, a cursor
+    // place in line 6, may stand before it)
     let mut cell = None;
     let text = String::from_utf8_lossy(r);
-    if let Some(i) = text.find("\x1b[6;") {
-        let rest = &text[i + 4..];
-        if let Some(end) = rest.find('t') {
-            let mut it = rest[..end].split(';').filter_map(|n| n.parse::<u16>().ok());
-            if let (Some(h), Some(w)) = (it.next(), it.next())
-                && w > 1
-                && h > 1
-            {
-                cell = Some((w, h));
-            }
+    for rest in text.split("\x1b[6;").skip(1) {
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != ';').unwrap_or(rest.len());
+        if rest[end..].starts_with('t')
+            && let Some((h, w)) = rest[..end].split_once(';')
+            && let (Ok(h), Ok(w)) = (h.parse::<u16>(), w.parse::<u16>())
+            && w > 1
+            && h > 1
+        {
+            cell = Some((w, h));
         }
     }
     Graphics { transfer, cell }
@@ -142,5 +158,6 @@ mod tests {
         assert!(matches!(g.transfer, Some(Transfer::Shared)));
         assert_eq!(g.cell, Some((10, 20)));
         assert!(da1_seen(b"\x1b[?62;22c"));
+        assert_eq!(parse(b"\x1b[6;5R\x1b[6;40;20t\x1b[?62c").cell, Some((20, 40)));
     }
 }
