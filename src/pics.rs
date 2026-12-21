@@ -85,6 +85,11 @@ pub struct Pics {
     /// Moving pictures shown in the last draw and in this one: the others'
     /// drawn frame is let go (made again from their frames when back).
     shown_before: HashSet<String>,
+    /// the draw each picture was last shown in (on screen now: kept)
+    seen: HashMap<String, u64>,
+    /// pictures drawn so far (the memory report: a picture drawn again and
+    /// again shows here)
+    decoded: u64,
     shown_now: HashSet<String>,
     done: Receiver<(String, Option<Pic>)>,
     ready: HashMap<String, Pic>,
@@ -158,8 +163,15 @@ fn decode(job: &Job) -> Option<Pic> {
 /// as the style samples in its box (the video player's layout), so drawing
 /// a frame resizes nothing and converts few pixels.
 fn anim_size(job: &Job, (w, h): (u32, u32)) -> (u32, u32) {
-    let layout = video_layout((w.max(1), h.max(1)), job.style, job.cols, job.rows, job.cell, job.scale);
-    let (fw, fh) = (layout.fit.2 as u32, layout.fit.3 as u32);
+    let (fw, fh) = if job.style == Style::Image {
+        // the plain picture is drawn at the terminal's own pixels: fit those
+        let (aw, ah) = (f32::from(job.cols) * f32::from(job.cell.0.max(1)), f32::from(job.rows) * f32::from(job.cell.1.max(1)));
+        let k = (aw / w.max(1) as f32).min(ah / h.max(1) as f32);
+        ((w.max(1) as f32 * k).round() as u32, (h.max(1) as f32 * k).round() as u32)
+    } else {
+        let layout = video_layout((w.max(1), h.max(1)), job.style, job.cols, job.rows, job.cell, job.scale);
+        (layout.fit.2 as u32, layout.fit.3 as u32)
+    };
     // never larger than the picture itself (small stickers stay crisp)
     let (fw, fh) = if fw > w.max(2) || fh > h.max(2) { (w.max(2), h.max(2)) } else { (fw, fh) };
     (fw.max(2) & !1, fh.max(2) & !1)
@@ -559,6 +571,8 @@ impl Pics {
             jobs,
             draw: 0,
             shown_before: HashSet::new(),
+            seen: HashMap::new(),
+            decoded: 0,
             shown_now: HashSet::new(),
             done,
             ready: HashMap::new(),
@@ -613,6 +627,12 @@ impl Pics {
     /// (it loops) drawn, and which frame that is (1-based; 0 for a still).
     pub fn frame(&mut self, key: &str, ms: u64) -> Option<(u32, &Pic)> {
         let pic = self.ready.get_mut(key)?;
+        match self.seen.get_mut(key) {
+            Some(d) => *d = self.draw,
+            None => {
+                self.seen.insert(key.to_string(), self.draw);
+            }
+        }
         if !pic.moving() {
             return Some((0, pic));
         }
@@ -641,6 +661,7 @@ impl Pics {
 
     /// Forget a drawn picture (asked for again on its next showing).
     pub fn forget(&mut self, key: &str) {
+        self.seen.remove(key);
         if let Some(pic) = self.ready.remove(key) {
             self.bytes = self.bytes.saturating_sub(pic.bytes());
             if let Some(i) = self.order.iter().position(|k| k == key) {
@@ -665,8 +686,9 @@ impl Pics {
             cells += p.frame.cells.len() * 16;
         }
         format!(
-            "pictures {} (moving {moving}, with a layer {kept}), counted {} MB: layers {} MB, frames {} MB, cells {} MB",
+            "pictures {} (moving {moving}, with a layer {kept}, drawn so far {}), counted {} MB: layers {} MB, frames {} MB, cells {} MB",
             self.ready.len(),
+            self.decoded,
             self.bytes >> 20,
             layers >> 20,
             clips >> 20,
@@ -688,12 +710,22 @@ impl Pics {
                 self.failed.insert(key);
                 continue;
             };
+            self.decoded += 1;
             let size = frame.bytes();
             self.bytes += size;
             self.ready.insert(key.clone(), frame);
             self.order.push_back(key);
-            while self.bytes > BUDGET && self.order.len() > 1 {
-                let Some(old) = self.order.pop_front() else { break };
+            // over the budget: the longest unseen go, never one on the screen
+            // (it would be drawn again at once, and blink)
+            let mut i = 0;
+            while self.bytes > BUDGET && i + 1 < self.order.len() {
+                let on_screen = self.seen.get(&self.order[i]).is_some_and(|&d| d + 1 >= self.draw);
+                if on_screen {
+                    i += 1;
+                    continue;
+                }
+                let old = self.order.remove(i).expect("in range");
+                self.seen.remove(&old);
                 if let Some(f) = self.ready.remove(&old) {
                     self.bytes -= f.bytes();
                 }
