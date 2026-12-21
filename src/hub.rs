@@ -11,23 +11,33 @@
 //! - `{"op":"stop","account"}`: stop the helper (log out, account removed, relogin).
 //!
 //! Hub → window: `{"account","ev":{…}}` for every helper event, and
-//! `{"account","exit":true}` when a helper stops.
+//! `{"account","exit":true}` when a helper stops; with `"again":<seconds>`
+//! when it is started again after that (it crashed).
 //!
 //! The hub leaves a few seconds after its last window, taking the helpers along.
 
-use crate::helper::{Event, Helper};
+use crate::helper::{Event, Helper, json_lines};
 use crate::model::Net;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long the hub waits for a window after the last one left.
 const LINGER: Duration = Duration::from_secs(5);
+/// A crashed helper is started again after these waits, one after another
+/// while it keeps crashing; then it stays down until the user logs in again.
+const AGAIN: [u64; 5] = [1, 5, 20, 60, 300];
+/// One that ran this long was fine: the waits start over.
+const FINE: Duration = Duration::from_secs(120);
+/// A window that doesn't read (stopped, stuck) may be this many bytes
+/// behind; then it is let go, and starts over when it comes back.
+const BEHIND: usize = 64 << 20;
 
 pub fn socket_path() -> PathBuf {
     crate::accounts::data_dir().join("hub.sock")
@@ -74,16 +84,17 @@ impl Hub {
         };
         let reader = stream.try_clone().map_err(|e| e.to_string())?;
         std::thread::spawn(move || {
-            for line in BufReader::new(reader).lines() {
-                let Ok(line) = line else { break };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            json_lines(reader, |mut v| {
                 let account = v["account"].as_str().unwrap_or("").to_string();
-                let mut body = if v["exit"].as_bool() == Some(true) { None } else { Some(v["ev"].clone()) };
-                body.iter_mut().for_each(crate::text::clean);
-                if events.send(Event { account, body }).is_err() {
-                    return;
-                }
-            }
+                let body = if v["exit"].as_bool() == Some(true) {
+                    v["again"].as_u64().map(|s| json!({ "ev": "restarting", "seconds": s }))
+                } else {
+                    let mut ev = v["ev"].take();
+                    crate::text::clean(&mut ev);
+                    Some(ev)
+                };
+                events.send(Event { account, body }).is_ok()
+            });
             let _ = events.send(Event { account: String::new(), body: None });
         });
         Ok(Hub { out: Arc::new(Mutex::new(stream)) })
@@ -188,10 +199,28 @@ fn retire(pid: i32) {
 
 // ------------------------------------------------------------------- hub side
 
-static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The pipe SIGTERM is told through (a handler may only write).
+static TERM_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 extern "C" fn on_term(_: libc::c_int) {
-    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    let fd = TERM_PIPE.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: write is allowed in a signal handler; one byte of a static
+    unsafe { libc::write(fd, b"t".as_ptr().cast(), 1) };
+}
+
+/// SIGTERM comes to `tx` as `Msg::Term`.
+fn catch_term(tx: Sender<Msg>) -> std::io::Result<()> {
+    let (mut reader, writer) = std::io::pipe()?;
+    TERM_PIPE.store(std::os::fd::IntoRawFd::into_raw_fd(writer), std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: a handler that only writes to the pipe just stored
+    unsafe { libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t) };
+    std::thread::spawn(move || {
+        let mut b = [0u8];
+        while reader.read_exact(&mut b).is_ok() {
+            let _ = tx.send(Msg::Term);
+        }
+    });
+    Ok(())
 }
 
 enum Msg {
@@ -199,6 +228,48 @@ enum Msg {
     Line(usize, Value),
     Left(usize),
     Helper(Event),
+    Term,
+}
+
+/// A window as the hub sees it: lines for it go through a thread of its own,
+/// so one that doesn't read holds up neither the hub nor the other windows.
+struct Window {
+    lines: Sender<Arc<Vec<u8>>>,
+    behind: Arc<AtomicUsize>,
+    stream: UnixStream,
+}
+
+impl Window {
+    fn new(stream: UnixStream) -> Option<Window> {
+        let (lines, todo) = channel::<Arc<Vec<u8>>>();
+        let behind = Arc::new(AtomicUsize::new(0));
+        let (mut to, left) = (stream.try_clone().ok()?, behind.clone());
+        std::thread::spawn(move || {
+            for line in todo {
+                if to.write_all(&line).is_err() {
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                left.fetch_sub(line.len(), Ordering::Relaxed);
+            }
+        });
+        Some(Window { lines, behind, stream })
+    }
+
+    fn send(&self, line: &Arc<Vec<u8>>) {
+        if self.behind.fetch_add(line.len(), Ordering::Relaxed) > BEHIND {
+            // its reader ends with this, and `Left` follows
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let _ = self.lines.send(line.clone());
+    }
+}
+
+fn line_of(v: &Value) -> Arc<Vec<u8>> {
+    let mut line = v.to_string();
+    line.push('\n');
+    Arc::new(line.into_bytes())
 }
 
 /// What a window that connects later needs: the newest login state, every
@@ -307,11 +378,40 @@ impl Cache {
 }
 
 struct Running {
-    helper: Helper,
+    /// None while it waits to be started again.
+    helper: Option<Helper>,
     cache: Cache,
     /// Which run of the account's helper this is: events of an earlier one
     /// (stopped for a relogin) are dropped.
     run: u64,
+    /// How it was started, to do it again.
+    net: Net,
+    dir: PathBuf,
+    start: Value,
+    since: Instant,
+    /// Crashes in a row, and when to start it again after the last.
+    crashes: usize,
+    again: Option<Instant>,
+}
+
+impl Running {
+    /// The helper is gone: when to start it again (seconds), None when it
+    /// isn't to be (logged out, or it crashed too many times).
+    fn crashed(&mut self) -> Option<u64> {
+        if self.cache.auth.as_ref().is_some_and(|a| a["state"] == "logged_out") {
+            return None;
+        }
+        if self.since.elapsed() > FINE {
+            self.crashes = 0;
+        }
+        let wait = *AGAIN.get(self.crashes)?;
+        self.crashes += 1;
+        self.helper = None;
+        // file ids and the rest are the old helper's: the new one says all anew
+        self.cache = Cache::default();
+        self.again = Some(Instant::now() + Duration::from_secs(wait));
+        Some(wait)
+    }
 }
 
 /// Helper events carry `account` + this + the run number.
@@ -328,31 +428,25 @@ pub fn serve() -> std::io::Result<()> {
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        // a newer window retires this hub: close the helpers cleanly
-        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
     }
+    let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
+    // a newer window retires this hub: close the helpers cleanly
+    catch_term(tx.clone())?;
     let path = socket_path();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
-    let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
             for (n, stream) in listener.incoming().enumerate() {
                 let Ok(stream) = stream else { continue };
                 let Ok(reader) = stream.try_clone() else { continue };
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 if tx.send(Msg::Join(n, stream)).is_err() {
                     return;
                 }
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    for line in BufReader::new(reader).lines() {
-                        let Ok(line) = line else { break };
-                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                            let _ = tx.send(Msg::Line(n, v));
-                        }
-                    }
+                    json_lines(reader, |v| tx.send(Msg::Line(n, v)).is_ok());
                     let _ = tx.send(Msg::Left(n));
                 });
             }
@@ -369,28 +463,56 @@ pub fn serve() -> std::io::Result<()> {
             }
         });
     }
-    let mut windows: HashMap<usize, UnixStream> = HashMap::new();
+    let mut windows: HashMap<usize, Window> = HashMap::new();
     let mut running: HashMap<String, Running> = HashMap::new();
     let mut alone_since = Some(Instant::now());
     let mut runs = 0u64;
-    let send = |w: &mut UnixStream, v: &Value| {
-        let mut line = v.to_string();
-        line.push('\n');
-        w.write_all(line.as_bytes()).is_ok()
+    let mut retired = false;
+    let spawn = |account: &str, run: u64, net: Net, dir: &std::path::Path, start: &Value| {
+        let mut h = Helper::spawn(net, &format!("{account}{RUN_SEP}{run}"), dir, htx.clone())?;
+        h.send(start.clone());
+        std::io::Result::Ok(h)
     };
     loop {
-        if alone_since.is_some_and(|t| t.elapsed() > LINGER) || STOP.load(std::sync::atomic::Ordering::Relaxed) {
+        let now = Instant::now();
+        if alone_since.is_some_and(|t| now > t + LINGER) {
             break;
         }
-        let msg = match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(m) => m,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
+        for (account, r) in running.iter_mut().filter(|(_, r)| r.again.is_some_and(|t| t <= now)) {
+            runs += 1;
+            r.again = None;
+            r.run = runs;
+            r.since = now;
+            match spawn(account, runs, r.net, &r.dir, &r.start) {
+                Ok(h) => r.helper = Some(h),
+                Err(_) => {
+                    let _ = tx.send(Msg::Helper(Event { account: format!("{account}{RUN_SEP}{runs}"), body: None }));
+                }
+            }
+        }
+        // sleep until something comes, or something is due
+        let due = running.values().filter_map(|r| r.again).chain(alone_since.map(|t| t + LINGER + Duration::from_millis(1))).min();
+        let msg = match due {
+            Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            },
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            },
         };
         match msg {
+            Msg::Term => {
+                retired = true;
+                break;
+            }
             Msg::Join(n, s) => {
-                windows.insert(n, s);
-                alone_since = None;
+                if let Some(w) = Window::new(s) {
+                    windows.insert(n, w);
+                    alone_since = None;
+                }
             }
             Msg::Left(n) => {
                 windows.remove(&n);
@@ -403,32 +525,33 @@ pub fn serve() -> std::io::Result<()> {
                 match v["op"].as_str() {
                     Some("start") => {
                         if let Some(r) = running.get(&account) {
-                            if let Some(w) = windows.get_mut(&n) {
+                            if let Some(w) = windows.get(&n) {
                                 for ev in r.cache.replay() {
-                                    send(w, &json!({ "account": account, "ev": ev }));
+                                    w.send(&line_of(&json!({ "account": account, "ev": ev })));
                                 }
                             }
                             continue;
                         }
-                        let (Some(net), Some(dir)) = (v["net"].as_str().and_then(net_from), v["dir"].as_str()) else { continue };
+                        let (Some(net), Some(dir)) = (v["net"].as_str().and_then(net_from), v["dir"].as_str().map(PathBuf::from)) else { continue };
                         runs += 1;
-                        match Helper::spawn(net, &format!("{account}{RUN_SEP}{runs}"), std::path::Path::new(dir), htx.clone()) {
-                            Ok(mut h) => {
-                                h.send(v["start"].clone());
-                                running.insert(account, Running { helper: h, cache: Cache::default(), run: runs });
+                        let start = v["start"].clone();
+                        match spawn(&account, runs, net, &dir, &start) {
+                            Ok(h) => {
+                                let r = Running { helper: Some(h), cache: Cache::default(), run: runs, net, dir, start, since: now, crashes: 0, again: None };
+                                running.insert(account, r);
                             }
                             Err(e) => {
                                 let ev = json!({ "ev": "error", "text": format!("can't start the {} helper: {e}", net.name()) });
-                                if let Some(w) = windows.get_mut(&n) {
-                                    send(w, &json!({ "account": account, "ev": ev }));
-                                    send(w, &json!({ "account": account, "exit": true }));
+                                if let Some(w) = windows.get(&n) {
+                                    w.send(&line_of(&json!({ "account": account, "ev": ev })));
+                                    w.send(&line_of(&json!({ "account": account, "exit": true })));
                                 }
                             }
                         }
                     }
                     Some("send") => {
-                        if let Some(r) = running.get_mut(&account) {
-                            r.helper.send(v["cmd"].clone());
+                        if let Some(h) = running.get_mut(&account).and_then(|r| r.helper.as_mut()) {
+                            h.send(v["cmd"].clone());
                         }
                     }
                     Some("stop") => {
@@ -447,17 +570,21 @@ pub fn serve() -> std::io::Result<()> {
                         r.cache.keep(body);
                         json!({ "account": account, "ev": body })
                     }
-                    None => {
-                        running.remove(&account);
-                        json!({ "account": account, "exit": true })
-                    }
+                    None => match r.crashed() {
+                        Some(wait) => json!({ "account": account, "exit": true, "again": wait }),
+                        None => {
+                            running.remove(&account);
+                            json!({ "account": account, "exit": true })
+                        }
+                    },
                 };
-                windows.retain(|_, w| send(w, &line));
+                let line = line_of(&line);
+                windows.values().for_each(|w| w.send(&line));
             }
         }
     }
     // a newer hub may own the socket path already
-    if !STOP.load(std::sync::atomic::Ordering::Relaxed) {
+    if !retired {
         let _ = std::fs::remove_file(&path);
     }
     // the helpers close as `running` drops

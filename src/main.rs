@@ -1501,6 +1501,24 @@ impl App {
         }
     }
 
+    /// A new helper (one account's, or all with a new hub) numbers its files
+    /// anew: what this window knows by the old numbers would show the wrong
+    /// pictures.
+    fn forget_files(&mut self, account: Option<&str>) {
+        let gone = |a: &str| account.is_none_or(|x| x == a);
+        self.files.retain(|(a, _), _| !gone(a));
+        self.asked.retain(|(a, _)| !gone(a));
+        self.asked_ctx.retain(|(a, ..)| !gone(a));
+        self.custom_emoji.retain(|(a, _), _| !gone(a));
+        self.stickers.retain(|a, _| !gone(a));
+        for c in self.chats.iter_mut().filter(|c| gone(&c.account)) {
+            c.messages.clear();
+            c.context.clear();
+            c.history = History::Unloaded;
+            c.photo = None;
+        }
+    }
+
     fn on_event(&mut self, ev: Event) {
         let id = ev.account;
         if id.is_empty() {
@@ -1509,19 +1527,11 @@ impl App {
             match hub::Hub::connect(self.tx.clone()) {
                 Ok(h) => {
                     self.hub = h;
-                    // a new helper numbers its files anew: what this window
-                    // knows by the old numbers would show the wrong pictures
-                    self.files.clear();
-                    for c in &mut self.chats {
-                        c.messages.clear();
-                        c.history = History::Unloaded;
-                        c.photo = None;
-                    }
+                    self.forget_files(None);
                     let ids: Vec<String> = self.accounts.iter().map(|a| a.id.clone()).collect();
                     for id in ids {
                         self.start_helper(&id);
                     }
-                    self.asked.clear();
                 }
                 Err(e) => self.say(format!("lost the chat hub: {e}")),
             }
@@ -1538,6 +1548,7 @@ impl App {
             {
                 a.state = State::Down("helper stopped".into());
                 let name = a.net.name();
+                self.methods.remove(&id);
                 self.login_error(&id, format!("the {name} helper stopped; see helper.log in its data dir"));
             }
             return;
@@ -1546,6 +1557,22 @@ impl App {
         match body["ev"].as_str() {
             Some("error") => self.login_error(&id, s("text").unwrap_or_default()),
             Some("log") => self.say(s("text").unwrap_or_default()),
+            Some("restarting") => {
+                // it crashed: the hub starts it again, and it says all anew
+                let secs = body["seconds"].as_u64().unwrap_or(0);
+                self.forget_files(Some(&id));
+                self.methods.remove(&id);
+                if self.call.as_ref().is_some_and(|c| c.account == id) {
+                    self.call = None;
+                    self.call_view = false;
+                }
+                self.voice_here.retain(|(a, _), _| *a != id);
+                if let Some(a) = self.account(&id) {
+                    a.state = State::Down("helper stopped".into());
+                    let name = a.net.name();
+                    self.login_error(&id, format!("the {name} helper stopped; starting it again in {secs} s"));
+                }
+            }
             Some("auth") => self.on_auth(&id, &body),
             Some("chat") => {
                 self.on_chat(&id, &body);
@@ -3534,7 +3561,9 @@ impl App {
     fn send_draft(&mut self) {
         let Some(c) = self.current() else { return };
         let (account, chat) = (self.chats[c].account.clone(), self.chats[c].id.clone());
-        let Some(h) = self.helpers.get_mut(&account) else {
+        // its helper is being started again: the text stays for then
+        let down = self.accounts.iter().any(|a| a.id == account && matches!(a.state, State::Down(_)));
+        let Some(h) = self.helpers.get_mut(&account).filter(|_| !down) else {
             self.say("this account is not connected");
             return;
         };

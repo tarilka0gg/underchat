@@ -21,6 +21,10 @@ its session there (TDLib database, whatsmeow sqlite, Discord token file).
 | `logout` | | Log out and wipe the session. Ends with `auth` `logged_out`. |
 | `quit` | | Close cleanly and exit 0. |
 
+A helper that ends on its own (not told to `quit`, not logged out) is started
+again by the hub after 1, 5, 20, 60 and 300 seconds, with the same `start`; it
+says everything anew, and its file ids may be other ones.
+
 ## Events (helper → chat)
 `{"ev":"auth","state":...}`; the states are:
 | state | extra fields | chat shows |

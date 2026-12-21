@@ -4,10 +4,10 @@
 use crate::model::Net;
 use serde_json::{Value, json};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Sender, channel};
 
 /// An event from a helper, tagged with the account it belongs to.
 pub struct Event {
@@ -18,7 +18,31 @@ pub struct Event {
 
 pub struct Helper {
     child: Child,
-    stdin: ChildStdin,
+    /// Lines for its stdin, written by a thread: a helper that is busy (or
+    /// stuck) and doesn't read doesn't hold up the others.
+    lines: Sender<Vec<u8>>,
+}
+
+/// Every JSON line of `from`, until it ends or `each` says stop. A line that
+/// isn't JSON is skipped, and bytes that aren't UTF-8 (a text cut in the
+/// middle of a letter) become `U+FFFD`: neither ends the reading.
+pub fn json_lines(from: impl Read, mut each: impl FnMut(Value) -> bool) {
+    let mut from = BufReader::new(from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match from.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&line))
+            && !each(v)
+        {
+            return;
+        }
+        // one huge line (a long member list) isn't kept room for
+        line.shrink_to(64 * 1024);
+    }
 }
 
 fn binary(net: Net) -> PathBuf {
@@ -44,26 +68,28 @@ impl Helper {
         std::fs::create_dir_all(dir)?;
         let log = File::create(dir.join("helper.log"))?;
         let mut child = Command::new(binary(net)).arg(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).spawn()?;
-        let stdin = child.stdin.take().expect("piped stdin");
+        let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let account = account.to_string();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    let _ = events.send(Event { account: account.clone(), body: Some(v) });
-                }
-            }
+            json_lines(stdout, |v| events.send(Event { account: account.clone(), body: Some(v) }).is_ok());
             let _ = events.send(Event { account, body: None });
         });
-        Ok(Helper { child, stdin })
+        let (lines, todo) = channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for line in todo {
+                if stdin.write_all(&line).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Helper { child, lines })
     }
 
     pub fn send(&mut self, cmd: Value) {
         let mut line = cmd.to_string();
         line.push('\n');
-        let _ = self.stdin.write_all(line.as_bytes());
-        let _ = self.stdin.flush();
+        let _ = self.lines.send(line.into_bytes());
     }
 
     pub fn cmd(&mut self, name: &str) {
@@ -83,5 +109,21 @@ impl Drop for Helper {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_lines_dont_end_the_reading() {
+        let mut got = Vec::new();
+        let input = b"{\"a\":1}\nnot json\n{\"t\":\"\xd0\"}\n\n{\"a\":2}\n{\"a\":".as_slice();
+        json_lines(input, |v| {
+            got.push(v);
+            true
+        });
+        assert_eq!(got, vec![json!({"a":1}), json!({"t":"\u{fffd}"}), json!({"a":2})]);
     }
 }
