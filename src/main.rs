@@ -482,6 +482,17 @@ struct DevPick {
     sel: usize,
 }
 
+/// What was being written in a chat, kept while another one is open.
+#[derive(Default)]
+struct Unsent {
+    draft: String,
+    reply: Option<String>,
+    attach: Option<std::path::PathBuf>,
+    editing: Option<String>,
+    mentions: Vec<(String, String)>,
+    aside: String,
+}
+
 struct App {
     chats: Vec<Chat>,
     tab: usize,
@@ -489,6 +500,11 @@ struct App {
     sel: usize,
     focus: Focus,
     draft: text::Draft,
+    /// The chat the line belongs to (account, id), and the other chats' lines.
+    writing_in: Option<(String, String)>,
+    unsent: HashMap<(String, String), Unsent>,
+    /// The line as it was before `E` or `f` took its place.
+    aside: String,
     /// Lines scrolled up from the bottom of the history.
     scroll: usize,
     quit: bool,
@@ -528,8 +544,8 @@ struct App {
     reacting: Option<Reacting>,
     /// Custom emoji (reactions) as stickers, by (account, id).
     custom_emoji: HashMap<(String, String), model::Media>,
-    /// Looking for an answered message in older history: (chat, id, loads).
-    jump: Option<(usize, String, u8)>,
+    /// Looking for an answered message in older history: (account, chat, id, loads).
+    jump: Option<(String, String, String, u8)>,
     /// Online state by (account, user id): ("online"|"offline"|"recently"|
     /// "week"|"month"|"long", last seen). A private chat's id is the user's.
     presence: HashMap<(String, String), (String, i64)>,
@@ -2197,7 +2213,7 @@ impl App {
             }
             Key::Char('f') => {
                 self.picking_file = true;
-                self.draft.clear();
+                self.aside = self.draft.take();
                 self.focus = Focus::Input;
             }
             Key::Char('g') | Key::Tab => self.step_style(true),
@@ -2297,7 +2313,7 @@ impl App {
             return;
         }
         self.say("looking for it in older messages…");
-        self.jump = Some((c, rid, 0));
+        self.jump = Some((self.chats[c].account.clone(), self.chats[c].id.clone(), rid, 0));
         if self.chats[c].history != History::Loading {
             self.load_history(c, true);
         }
@@ -2305,8 +2321,9 @@ impl App {
 
     /// After older messages came: the message `t` is after, or load more.
     fn continue_jump(&mut self, ci: usize) {
-        let Some((c, rid, loads)) = self.jump.clone() else { return };
-        if c != ci {
+        let Some((account, chat, rid, loads)) = self.jump.clone() else { return };
+        let c = ci;
+        if self.chats[c].account != account || self.chats[c].id != chat {
             return;
         }
         if self.chats[c].messages.iter().any(|x| x.id == rid) {
@@ -2319,7 +2336,7 @@ impl App {
             self.jump = None;
             self.say("couldn't find that message (deleted, or very far back)");
         } else {
-            self.jump = Some((c, rid, loads + 1));
+            self.jump = Some((account, chat, rid, loads + 1));
             self.load_history(c, true);
         }
     }
@@ -2424,8 +2441,12 @@ impl App {
             self.say("a sticker can't be changed");
             return;
         }
-        self.draft.set(m.caption());
-        self.editing = Some(m.id.clone());
+        let (text, id) = (m.caption().to_string(), m.id.clone());
+        if self.editing.is_none() {
+            self.aside = self.draft.take();
+        }
+        self.draft.set(text);
+        self.editing = Some(id);
         self.reply = None;
         self.attach = None;
         self.focus = Focus::Input;
@@ -2611,8 +2632,10 @@ impl App {
                     }
                 } else if let Some((_, _, _, text)) = self.hits.kb.iter().find(|k| k.0 == y && (k.1..k.2).contains(&x)).cloned() {
                     // a click on the bot keyboard's key: sent as a message
+                    let kept = self.draft.take();
                     self.draft.set(text);
                     self.send_draft();
+                    self.draft.set(kept);
                 } else if let Some((_, msg, oi)) = self.hits.polls.iter().find(|p| p.0 == y).cloned() {
                     // a click on a poll's option: a vote
                     self.focus = Focus::Chat;
@@ -2631,6 +2654,49 @@ impl App {
                 }
             }
         }
+    }
+
+    /// What is being written belongs to its chat: when another one is open now,
+    /// its line comes back and the old one waits (it could be sent to the
+    /// wrong chat otherwise). What was picked in the old chat is let go.
+    fn follow_chat(&mut self) {
+        let now = self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone()));
+        if now == self.writing_in {
+            return;
+        }
+        if self.picking_file {
+            self.picking_file = false;
+            self.draft.set(std::mem::take(&mut self.aside));
+        }
+        let line = Unsent {
+            draft: self.draft.take(),
+            reply: self.reply.take(),
+            attach: self.attach.take(),
+            editing: self.editing.take(),
+            mentions: std::mem::take(&mut self.mentions_used),
+            aside: std::mem::take(&mut self.aside),
+        };
+        if let Some(k) = self.writing_in.take()
+            && (!line.draft.trim().is_empty() || line.reply.is_some() || line.attach.is_some())
+        {
+            self.unsent.insert(k, line);
+        }
+        if let Some(u) = now.as_ref().and_then(|k| self.unsent.remove(k)) {
+            self.draft.set(u.draft);
+            self.reply = u.reply;
+            self.attach = u.attach;
+            self.editing = u.editing;
+            self.mentions_used = u.mentions;
+            self.aside = u.aside;
+        }
+        self.writing_in = now;
+        self.msel = None;
+        self.confirm_delete = None;
+        self.button_pick = None;
+        self.reacting = None;
+        self.kb_sel = None;
+        self.mention = None;
+        self.mention_off = None;
     }
 
     fn switch_tab(&mut self, tab: usize) {
@@ -3369,7 +3435,7 @@ impl App {
                 self.reply = None;
                 self.attach = None;
                 if self.editing.take().is_some() {
-                    self.draft.clear();
+                    self.draft.set(std::mem::take(&mut self.aside));
                 }
                 self.focus = Focus::Chat;
             }
@@ -3524,7 +3590,7 @@ impl App {
         match k {
             Key::Esc => {
                 self.picking_file = false;
-                self.draft.clear();
+                self.draft.set(std::mem::take(&mut self.aside));
             }
             Key::Char(c) => self.draft.insert(c.encode_utf8(&mut [0; 4])),
             Key::Paste(p) => self.draft.insert(p.trim()),
@@ -3543,7 +3609,7 @@ impl App {
                 Some(path) => {
                     self.attach = Some(path);
                     self.picking_file = false;
-                    self.draft.clear();
+                    self.draft.set(std::mem::take(&mut self.aside));
                 }
                 None => self.say("no such file"),
             },
@@ -3579,6 +3645,7 @@ impl App {
         if let Some(id) = self.editing.take() {
             let caption = self.chats[c].messages.iter().find(|m| m.id == id).is_some_and(|m| m.media.is_some());
             h.send(json!({ "cmd": "edit", "chat": chat, "message": id, "text": text, "caption": caption }));
+            self.draft.set(std::mem::take(&mut self.aside));
             self.focus = Focus::Chat;
             return;
         }
@@ -4888,7 +4955,11 @@ impl App {
             let (colour, last) = match (call_now, self.doing(&c.account, &c.id)) {
                 (Some(l), _) => (ONLINE, l),
                 (None, Some(d)) => (ACCENT, d),
-                (None, None) => (DIM, last),
+                // a line begun there and not sent
+                (None, None) => match self.unsent.get(&(c.account.clone(), c.id.clone())).filter(|u| !u.draft.trim().is_empty()) {
+                    Some(u) if !picked => (ACCENT, format!("✎ {}", u.draft.trim())),
+                    _ => (DIM, last),
+                },
             };
             let _ = write!(out, "\x1b[{};1H{bg}{}\x1b[{};{x}H {colour}{}\x1b[0m", row + 1, " ".repeat(aw + 1), row + 1, fit(&last, list_w.saturating_sub(2)));
             if self.chat_presence(&c.account, &c.id).is_some_and(|p| p.0 == "online") {
@@ -5771,6 +5842,9 @@ fn main() -> io::Result<()> {
         sel: 0,
         focus: Focus::List,
         draft: text::Draft::default(),
+        writing_in: None,
+        unsent: HashMap::new(),
+        aside: String::new(),
         scroll: 0,
         quit: false,
         screen,
@@ -5916,10 +5990,14 @@ fn main() -> io::Result<()> {
         dirty = !keys.is_empty() || (app.animating && last_frame.elapsed() >= frame);
         for k in keys {
             app.key(k);
+            app.follow_chat();
         }
         while let Ok(ev) = rx.try_recv() {
             app.on_event(ev);
             dirty = true;
+        }
+        if dirty {
+            app.follow_chat();
         }
         if app.pics.collect() {
             dirty = true;
