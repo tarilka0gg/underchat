@@ -216,6 +216,7 @@ impl Chat {
 pub fn when(t: i64) -> String {
     let local = |t: i64| {
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        #[allow(deprecated)] // musl's libc crate deprecates the alias; the size is right
         let tt = t as libc::time_t;
         unsafe { libc::localtime_r(&tt, &mut tm) };
         tm

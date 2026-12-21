@@ -1,0 +1,8 @@
+# The musl build image for release/build.sh: Alpine 3.24 and what the build uses.
+FROM docker.io/library/alpine:3.24
+RUN apk add --no-cache bash coreutils findutils grep sed tar xz file patchelf binutils \
+        ca-certificates curl git python3 \
+        build-base linux-headers cmake samurai pkgconf gperf autoconf automake libtool rust cargo \
+        zlib-dev openssl-dev curl-dev opus-dev libsodium-dev pulseaudio-dev ffmpeg-dev \
+        rlottie-dev libjpeg-turbo-dev libvpx-dev openh264-dev alsa-lib-dev nlohmann-json \
+        ffmpeg pango-tools font-noto-emoji fontconfig

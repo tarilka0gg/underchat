@@ -1,7 +1,11 @@
+<p align="center"><img src="assets/logo.svg" width="128" alt="underchat logo"></p>
+
 # underchat
 
 Telegram, WhatsApp and Discord in one terminal window, with pictures,
 stickers, GIFs and calls. The command is `chat`.
+
+![A tour: Telegram chats, a poll, WhatsApp, a GIF playing in Discord](assets/screens/tour.gif)
 
 Pictures are drawn by [underlay](https://github.com/tarilka0gg/underlay): in
 terminals with kitty graphics (Ghostty, kitty, [underterm](https://github.com/tarilka0gg/underterm))
@@ -13,6 +17,32 @@ keyboard layout.
 > WhatsApp (Meta) or Discord. WhatsApp and Discord do not allow third-party
 > clients: using one can get an account limited or banned. Use it at your own
 > risk.
+
+## Screenshots
+
+**A chat with photos.** The chat list on the left, the open chat in the
+middle, who or what it is on the right. In kitty-graphics terminals the
+pictures are real pictures.
+
+![A Telegram chat with photos and reactions](assets/screens/chat.png)
+
+**Polls and reactions**, answered with a key.
+
+![A poll in a group](assets/screens/poll.png)
+
+**Every network in one list**: here a WhatsApp group (`A` switches accounts).
+
+![A WhatsApp group with a photo](assets/screens/whatsapp.png)
+
+**Text art.** `g` switches the picture style. Over-mini draws the picture
+under coloured letters; mini is letters alone and works in any terminal.
+
+![Pictures as over-mini text art](assets/screens/over-mini.png)
+
+![Pictures and a GIF as mini text art](assets/screens/mini.png)
+
+<sub>Made-up chats. Photos: NASA (public domain); the GIFs are a Mandelbrot
+zoom and the Game of Life, drawn with ffmpeg. Taken in Ghostty.</sub>
 
 ## What it does
 
@@ -52,16 +82,22 @@ The helpers speak JSON lines over stdin/stdout: see [docs/PROTOCOL.md](docs/PROT
 
 ## Install from a release
 
-The [release archive](https://github.com/tarilka0gg/underchat/releases/latest)
-for Linux x86_64 has `chat`, its helpers and every library and tool they use
-(TDLib, WebRTC, FFmpeg, pango-view and the emoji font). It runs on distros with
-glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 and later), on CPUs
-from 2013 on (x86-64-v3), with the ALSA library (`libasound.so.2`: desktops
-have it) and PulseAudio or PipeWire for sound.
+The [release archives](https://github.com/tarilka0gg/underchat/releases/latest)
+for Linux x86_64 have `chat`, its helpers and every library and tool they use
+(TDLib, WebRTC, FFmpeg, pango-view and the emoji font). Pick the one for your
+system:
+
+- `underchat-<version>-linux-x86_64.tar.xz`: glibc 2.39 or newer (Ubuntu
+  24.04, Debian 13, Fedora 40, Arch and later);
+- `underchat-<version>-linux-x86_64-musl.tar.xz`: musl (Alpine, Void musl,
+  Chimera).
+
+Both need a CPU from 2013 on (x86-64-v3), the ALSA library (`libasound.so.2`;
+`alsa-lib` on Alpine; desktops have it) and PulseAudio or PipeWire for sound.
 
 ```sh
-tar xf underchat-0.1.0-linux-x86_64.tar.xz
-underchat-0.1.0-linux-x86_64/install.sh
+tar xf underchat-0.1.1-linux-x86_64.tar.xz
+underchat-0.1.1-linux-x86_64/install.sh
 chat
 ```
 
@@ -92,7 +128,8 @@ which takes a while; later runs reuse them.
 
 The release build targets x86-64-v3 (Haswell and newer, 2013+): see
 `.cargo/config.toml`. `release/make.sh` builds the release archive in an
-Ubuntu 24.04 container (podman).
+Ubuntu 24.04 container (podman); `FLAVOR=musl release/make.sh` the musl one in
+Alpine 3.24.
 
 ## Signing in
 

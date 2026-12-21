@@ -1,7 +1,8 @@
 #!/bin/bash
-# Builds a self-contained underchat release inside the build image
-# (release/Containerfile, Ubuntu 24.04; glibc 2.39: Ubuntu 24.04, Debian 13, Fedora 40 and newer). Run by
-# release/make.sh; /src is the source (read-only), /cache keeps every
+# Builds a self-contained underchat release inside a build image: glibc
+# (release/Containerfile, Ubuntu 24.04: runs on Ubuntu 24.04, Debian 13,
+# Fedora 40 and newer) or musl (release/Containerfile.musl, Alpine 3.24: runs
+# on Alpine and other musl systems). Run by release/make.sh; /src is the source (read-only), /cache keeps every
 # finished step, /out gets the archive. Each stage leaves a mark in /cache and
 # is skipped the next time, so a failed run continues where it stopped.
 set -euo pipefail
@@ -10,6 +11,8 @@ mkdir -p "$HOME" /cache/marks
 done_() { [ -f "/cache/marks/$1" ]; }
 mark() { touch "/cache/marks/$1"; }
 jobs=${JOBS:-12}
+musl=false
+[ -f /etc/alpine-release ] && musl=true
 
 P=/cache/prefix
 export PKG_CONFIG_PATH=$P/lib/pkgconfig:$P/lib/x86_64-linux-gnu/pkgconfig CMAKE_PREFIX_PATH=$P
@@ -17,7 +20,8 @@ mkdir -p "$P" /cache/src
 
 # Rust and Go
 if ! done_ toolchains; then
-    curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable >/dev/null
+    # Alpine's own Rust links dynamically against musl, as needed here
+    $musl || curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable >/dev/null
     curl -fsSL https://go.dev/dl/go1.27.3.linux-amd64.tar.gz | tar xz -C /cache
     mark toolchains
 fi
@@ -29,7 +33,7 @@ if ! done_ yyjson; then
     git clone -q --depth 1 --branch 0.12.0 https://github.com/ibireme/yyjson.git
     cmake -S yyjson -B yyjson/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$P \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF >/dev/null
-    cmake --build yyjson/b >/dev/null && cmake --install yyjson/b >/dev/null
+    cmake --build yyjson/b > /cache/yyjson.log 2>&1 || { tail -20 /cache/yyjson.log; exit 1; } && cmake --install yyjson/b >/dev/null
     mark yyjson
 fi
 
@@ -54,8 +58,9 @@ if ! done_ tg_owt; then
     git -C tg_owt checkout -q $TG_OWT
     git -C tg_owt submodule update -q --init --recursive
     cmake -S tg_owt -B tg_owt/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$P \
-        -DBUILD_SHARED_LIBS=OFF -DTG_OWT_USE_X11=OFF -DTG_OWT_USE_PIPEWIRE=OFF >/dev/null
-    cmake --build tg_owt/b -j "$jobs" >/dev/null
+        -DBUILD_SHARED_LIBS=OFF -DTG_OWT_USE_X11=OFF -DTG_OWT_USE_PIPEWIRE=OFF \
+        -DCMAKE_CXX_FLAGS="-include cstdint" >/dev/null # GCC 15: some files forget <cstdint>
+    cmake --build tg_owt/b -j "$jobs" > /cache/tg_owt.log 2>&1 || { grep -E ' error: ' /cache/tg_owt.log | head; exit 1; }
     cmake --install tg_owt/b >/dev/null
     mark tg_owt
 fi
@@ -88,7 +93,7 @@ if ! done_ tgcall; then
     helpers/telegram/call/fetch-tgcalls.sh
     cmake -S helpers/telegram/call -B target/tgcall -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DTGCALLS_DIR=$TGCALLS_DIR -DCMAKE_CXX_FLAGS="-I$P/include" -DCMAKE_EXE_LINKER_FLAGS="-L$P/lib" >/dev/null
-    cmake --build target/tgcall -j "$jobs" >/dev/null
+    cmake --build target/tgcall -j "$jobs" > /cache/tgcall.log 2>&1 || { grep -E ' error: ' /cache/tgcall.log | head; exit 1; }
     cp target/tgcall/uc-tgcall $O/
     mark tgcall
 fi
@@ -99,6 +104,7 @@ fi
 # ffprobe, pango-view and the emoji font
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 name=underchat-$version-linux-x86_64
+$musl && name=$name-musl
 D=/cache/$name
 rm -rf "$D" && mkdir -p "$D/lib" "$D/tools/fonts" "$D/licenses"
 for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp; do
@@ -107,7 +113,7 @@ done
 install -m755 helpers/discord/uc-captcha "$D/uc-captcha"
 cp -L "$tdlib"/lib/libtdjson.so.* "$D/lib/"
 install -m755 /usr/bin/ffmpeg /usr/bin/ffprobe /usr/bin/pango-view "$D/tools/"
-cp /usr/share/fonts/truetype/noto/NotoColorEmoji.ttf "$D/tools/fonts/"
+cp "$(find /usr/share/fonts -name NotoColorEmoji.ttf | head -1)" "$D/tools/fonts/"
 cat > "$D/tools/fonts.conf" <<'EOF'
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
@@ -117,9 +123,10 @@ cat > "$D/tools/fonts.conf" <<'EOF'
   <dir prefix="relative">fonts</dir>
 </fontconfig>
 EOF
-skip='^(linux-vdso|ld-linux-x86-64|libc|libm|libdl|libpthread|librt|libresolv|libutil|libasound)\.so'
+skip='^(linux-vdso|ld-linux-x86-64|ld-musl-x86_64|libc|libc\.musl-x86_64|libm|libdl|libpthread|librt|libresolv|libutil|libasound)\.so'
 bundle() { # copy the libraries $1 needs (and theirs) into lib/
-    ldd "$1" | awk '/=> \//{print $1, $3}' | while read -r soname path; do
+    # musl's ldd fails on a library not found yet (TDLib, before the rpath)
+    { ldd "$1" 2>/dev/null || true; } | awk '/=> \//{print $1, $3}' | while read -r soname path; do
         echo "$soname" | grep -Eq "$skip" && continue
         [ -e "$D/lib/$soname" ] || cp -L "$path" "$D/lib/$soname"
     done
@@ -137,10 +144,23 @@ strip --strip-unneeded "$D"/lib/*.so* "$D"/chat "$D"/uc-telegram "$D"/uc-tgs "$D
 
 # licences of what is inside
 cp LICENSE "$D/licenses/underchat.txt"
-for pkg in $(for f in "$D"/lib/*.so* "$D"/tools/ffmpeg "$D"/tools/pango-view; do dpkg -S "$(readlink -f /usr/lib/x86_64-linux-gnu/$(basename "$f") 2>/dev/null || echo /usr/bin/$(basename "$f"))" 2>/dev/null | cut -d: -f1; done | sort -u); do
-    if [ -f "/usr/share/doc/$pkg/copyright" ]; then cp "/usr/share/doc/$pkg/copyright" "$D/licenses/$pkg.txt"; fi
-done
-cp /usr/share/doc/fonts-noto-color-emoji/copyright "$D/licenses/fonts-noto-color-emoji.txt"
+if $musl; then
+    # Alpine keeps no licence texts: the packages inside with their licences
+    for f in "$D"/lib/*.so* "$D"/tools/ffmpeg "$D"/tools/pango-view /usr/share/fonts/noto/NotoColorEmoji.ttf; do
+        real=$(readlink -f "/usr/lib/$(basename "$f")" 2>/dev/null || true)
+        [ -e "$real" ] || real=$(readlink -f "/lib/$(basename "$f")" 2>/dev/null || true)
+        [ -e "$real" ] || real=/usr/bin/$(basename "$f")
+        [ -e "$f" ] && case $f in /usr/*) real=$f ;; esac
+        apk info -q --who-owns "$real" 2>/dev/null | sed 's/.* is owned by //' || true
+    done | sort -u | while read -r pkg; do
+        apk info -a "${pkg%-*-r*}" 2>/dev/null | awk -v p="$pkg" '/license:$/ {getline; print p ": " $0; exit}'
+    done > "$D/licenses/alpine-packages.txt"
+else
+    for pkg in $(for f in "$D"/lib/*.so* "$D"/tools/ffmpeg "$D"/tools/pango-view; do dpkg -S "$(readlink -f /usr/lib/x86_64-linux-gnu/$(basename "$f") 2>/dev/null || echo /usr/bin/$(basename "$f"))" 2>/dev/null | cut -d: -f1; done | sort -u); do
+        if [ -f "/usr/share/doc/$pkg/copyright" ]; then cp "/usr/share/doc/$pkg/copyright" "$D/licenses/$pkg.txt"; fi
+    done
+    cp /usr/share/doc/fonts-noto-color-emoji/copyright "$D/licenses/fonts-noto-color-emoji.txt"
+fi
 cp "/cache/build/src/td-"*/LICENSE_1_0.txt "$D/licenses/tdlib.txt" 2>/dev/null || true
 cp $TGCALLS_DIR/LICENSE "$D/licenses/tgcalls.txt" 2>/dev/null || true
 cp /cache/src/tg_owt/LICENSE "$D/licenses/tg_owt.txt" 2>/dev/null || true
@@ -156,9 +176,9 @@ cp README.md "$D/"
 # checks: every program finds all its libraries, and the glibc it needs
 for f in "$D"/chat "$D"/uc-* "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view; do
     file "$f" | grep -q 'ELF.*dynamic' || continue
-    if ldd "$f" | grep -q 'not found'; then echo "MISSING for $f:"; ldd "$f" | grep 'not found'; exit 1; fi
+    if ldd "$f" 2>&1 | grep -Eq 'not found|Error loading'; then echo "MISSING for $f:"; ldd "$f" 2>&1 | grep -E 'not found|Error loading'; exit 1; fi
 done
-echo "needs glibc $(for f in "$D"/chat "$D"/uc-* "$D"/lib/*.so* "$D"/tools/*; do objdump -T "$f" 2>/dev/null; done | grep -o 'GLIBC_[0-9.]*' | sort -V | uniq | tail -1)"
+$musl || echo "needs glibc $(for f in "$D"/chat "$D"/uc-* "$D"/lib/*.so* "$D"/tools/*; do objdump -T "$f" 2>/dev/null; done | grep -o 'GLIBC_[0-9.]*' | sort -V | uniq | tail -1)"
 cd /cache && tar cf - "$name" | xz -T0 -9 > "/out/$name.tar.xz"
 (cd /out && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
 du -sh "$D" "/out/$name.tar.xz"

@@ -153,7 +153,9 @@ static void *td_loop(void *arg) {
          * system, now and then */
         if (time(NULL) - trimmed >= 60) {
             trimmed = time(NULL);
+#ifdef __GLIBC__
             malloc_trim(0);
+#endif
         }
         const char *r = td_receive(1.0);
         if (!r) continue;
@@ -213,7 +215,9 @@ int main(int argc, char **argv) {
     }
     /* two malloc arenas for TDLib's threads, not one each: an arena keeps
      * what its thread freed */
+#ifdef __GLIBC__
     mallopt(M_ARENA_MAX, 2);
+#endif
     dir = argv[1];
     if (uc_mkdirs(dir)) {
         perror(dir);

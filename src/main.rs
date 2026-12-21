@@ -3566,8 +3566,7 @@ impl App {
 
     /// What the window holds, for UC_MEMSTAT (counts and sizes only).
     fn memory_report(&self) -> String {
-        // SAFETY: mallinfo2 only reads the allocator's counters
-        let m = unsafe { libc::mallinfo2() };
+        let (in_use, held, mapped) = malloc_counts();
         let msgs: usize = self.chats.iter().map(|c| c.messages.len() + c.context.len()).sum();
         let text: usize = self
             .chats
@@ -3583,9 +3582,9 @@ impl App {
         format!(
             "rss {} MB | malloc in use {} MB, free but held {} MB, mmapped {} MB | chats {}, messages {msgs}, their text {} KB | {} | video feeds {} MB | sticker items {}",
             rss >> 10,
-            m.uordblks >> 20,
-            m.fordblks >> 20,
-            m.hblkhd >> 20,
+            in_use >> 20,
+            held >> 20,
+            mapped >> 20,
             self.chats.len(),
             text >> 10,
             self.pics.stats(),
@@ -4823,9 +4822,10 @@ impl App {
             let title_w = list_w.saturating_sub(3 + time.width() + uw);
             let _ = write!(
                 out,
-                "\x1b[{row};1H{bg}{mark}{}\x1b[{row};{x}H \x1b[1m{}\x1b[22m{unread}{DIM}{}\x1b[0m",
+                "\x1b[{row};1H{bg}{mark}{}\x1b[{row};{x}H \x1b[1m{}\x1b[22m {unread}{DIM}{}\x1b[0m",
                 " ".repeat(aw + 1),
-                fit(&format!("{fold}{}{}", c.title, if live { " 📞" } else { "" }), title_w),
+                // a column between a long name and the time
+                fit(&format!("{fold}{}{}", c.title, if live { " 📞" } else { "" }), title_w.saturating_sub(1)),
                 fit(&time, time.width() + 1)
             );
             let last = c.last().map_or(String::new(), |m| {
@@ -5608,6 +5608,46 @@ fn poll_of(v: &Value) -> Option<model::Poll> {
     })
 }
 
+/// glibc's allocator: two arenas, not one per picture worker (each keeps
+/// what its thread freed, and eight of them held tens of MB doing nothing),
+/// and big buffers (pictures, a GIF's frames) straight from the system and
+/// back to it when freed (glibc would otherwise move the line up after the
+/// first such free and put them in the heap, which then can't shrink).
+/// musl's allocator gives memory back by itself.
+#[cfg(target_env = "gnu")]
+fn tune_malloc() {
+    // SAFETY: mallopt only sets glibc tunables, before any thread starts
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 2 << 20);
+    }
+}
+#[cfg(not(target_env = "gnu"))]
+fn tune_malloc() {}
+
+/// Memory freed (pictures let go, chats closed) back to the system.
+#[cfg(target_env = "gnu")]
+fn trim_malloc() {
+    // SAFETY: malloc_trim only returns free heap pages to the kernel
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+#[cfg(not(target_env = "gnu"))]
+fn trim_malloc() {}
+
+/// The allocator's bytes in use, free but held, and mapped (glibc only).
+#[cfg(target_env = "gnu")]
+fn malloc_counts() -> (usize, usize, usize) {
+    // SAFETY: mallinfo2 only reads the allocator's counters
+    let m = unsafe { libc::mallinfo2() };
+    (m.uordblks, m.fordblks, m.hblkhd)
+}
+#[cfg(not(target_env = "gnu"))]
+fn malloc_counts() -> (usize, usize, usize) {
+    (0, 0, 0)
+}
+
 /// A release keeps the programs chat runs (ffmpeg, ffprobe, pango-view) in
 /// `tools/` beside it, and an emoji font with a fontconfig file there: they
 /// come first, for chat and its helpers.
@@ -5636,16 +5676,7 @@ fn main() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--hub") {
         return hub::serve();
     }
-    // two malloc arenas, not one per picture worker: each keeps what its
-    // thread freed, and eight of them held tens of MB doing nothing
-    // SAFETY: mallopt only sets glibc tunables, before any thread starts
-    unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-        // big buffers (pictures, a GIF's frames) straight from the system and
-        // back to it when freed; glibc would otherwise move the line up after
-        // the first such free and put them in the heap, which then can't shrink
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 2 << 20);
-    }
+    tune_malloc();
     let (tx, rx): (Sender<Event>, Receiver<Event>) = channel();
     let tx_keep = tx.clone();
     let hub = match hub::Hub::connect(tx) {
@@ -5798,10 +5829,7 @@ fn main() -> io::Result<()> {
         // memory freed (pictures let go, chats closed) back to the system
         if last_trim.elapsed() >= Duration::from_secs(30) {
             last_trim = Instant::now();
-            // SAFETY: malloc_trim only returns free heap pages to the kernel
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            trim_malloc();
         }
         let size = term::size()?;
         // redraw once more when a status message runs out
