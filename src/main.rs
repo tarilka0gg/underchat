@@ -3342,6 +3342,7 @@ impl App {
             Key::CtrlV => self.paste_clipboard(),
             Key::CtrlS => self.open_picker(),
             Key::Char(c) => self.draft.insert(c.encode_utf8(&mut [0; 4])),
+            Key::NewLine => self.draft.insert("\n"),
             Key::Left => self.draft.left(),
             Key::Right => self.draft.right(),
             Key::Home => self.draft.home(),
@@ -5136,6 +5137,12 @@ impl App {
 /// (shown as a reversed cell; past the end, a reversed space), and its width.
 fn input_view(text: &str, cur: usize, room: usize, typing: bool) -> (String, usize) {
     let (before, after) = text.split_at(cur);
+    // no more of a long text than can show (each step below looks at it all),
+    // and a new line in it as ↵: the line has one row
+    let most = room.saturating_mul(4) + 8;
+    let from = before.char_indices().rev().nth(most).map_or(0, |(i, _)| i);
+    let before = before[from..].replace('\n', "↵");
+    let after: String = after.chars().take(most).map(|c| if c == '\n' { '↵' } else { c }).collect();
     let mut chars_after = after.chars();
     let under = chars_after.next();
     let rest: String = chars_after.collect();
@@ -5143,7 +5150,7 @@ fn input_view(text: &str, cur: usize, room: usize, typing: bool) -> (String, usi
     let under_w = under_s.width().max(1);
     // as much before the cursor as fits with a little after it in view
     let keep_after = rest.width().min(room / 3);
-    let mut start = before;
+    let mut start = before.as_str();
     while start.width() + under_w + keep_after > room && !start.is_empty() {
         start = &start[start.char_indices().nth(1).map_or(start.len(), |(i, _)| i)..];
     }
@@ -5377,7 +5384,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Open chat",
         &[
-            ("i, enter", "write a message (esc stops)"),
+            ("i, enter", "write a message (esc stops); alt-enter or shift-enter: a new line in it"),
             ("↑↓, j k", "pick a message (esc stops picking)"),
             ("r", "answer the picked message (or the newest)"),
             ("f", "send a file: type its path, or drop it on the window"),
@@ -5888,6 +5895,17 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_of_several_lines_shows_in_one_row() {
+        let (shown, w) = input_view("a\nb\nc", 3, 20, true);
+        assert_eq!((shown.as_str(), w), ("a↵b\x1b[7m↵\x1b[27mc", 5));
+        // a long one doesn't take long (it was seconds a draw)
+        let long = "рядок ".repeat(50_000);
+        let t = Instant::now();
+        assert_eq!(input_view(&long, long.len(), 30, true).1, 30);
+        assert!(t.elapsed() < Duration::from_millis(200), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn keys_work_in_ukrainian_and_russian_layouts() {

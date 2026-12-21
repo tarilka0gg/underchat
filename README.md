@@ -161,7 +161,7 @@ is in `~/.local/share/underchat`; settings are in `~/.config/underchat`.
 
 | open chat | |
 |---|---|
-| `i`, `enter` | write (`esc` stops) |
+| `i`, `enter` | write (`esc` stops, `alt-enter` starts a new line) |
 | `r` | answer |
 | `e`, `+` | react, 👍 |
 | `s` | stickers, GIFs, emoji |
