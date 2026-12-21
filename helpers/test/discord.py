@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""uc-discord on a stand-in for Discord's REST API and gateway, on this
+machine only: run by `make check`.
+usage: discord.py <port> <uc-discord built with -DAPI and -DGATEWAY on 127.0.0.1:port>...
+(one built with memory checks, one without: the checks themselves wake up)"""
+import base64
+import hashlib
+import json
+import os
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sent, live = [], []
+
+
+class Discord(socketserver.StreamRequestHandler):
+    def handle(self):
+        while line := self.rfile.readline().decode():
+            method, path, _ = line.split()
+            head = {}
+            while (h := self.rfile.readline().decode().strip()):
+                key, _, value = h.partition(":")
+                head[key.lower()] = value.strip()
+            if head.get("upgrade", "").lower() == "websocket":
+                return self.gateway(head["sec-websocket-key"])
+            body = self.rfile.read(int(head.get("content-length", 0)))
+            self.answer(method, path, json.loads(body or b"null"))
+
+    def answer(self, method, path, body):
+        reply = {"id": "1", "username": "me", "global_name": "Me"}
+        if method == "POST" and path.endswith("/messages"):
+            # the first of several takes longest
+            time.sleep(0.4 if body["content"] == "text 0" else 0)
+            sent.append(body["content"])
+            reply = {"id": str(1000 + len(sent)), "channel_id": "5", "content": body["content"], "author": {"id": "1", "username": "me"}}
+        data = json.dumps(reply).encode()
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+
+    def say(self, text):
+        data = text.encode()
+        size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data)) if len(data) < 65536 else b"\x7f" + struct.pack(">Q", len(data))
+        self.wfile.write(b"\x81" + size + data)
+
+    def gateway(self, key):
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.wfile.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
+        self.say(json.dumps({"op": 10, "d": {"heartbeat_interval": 41250}}))
+        live.append(self)
+        while self.rfile.read(1):
+            pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def event(name, d):
+    live[-1].say(json.dumps({"op": 0, "s": 1, "t": name, "d": d}))
+
+
+def until(what, seconds=10):
+    end = time.time() + seconds
+    while not what():
+        assert time.time() < end, "timed out"
+        time.sleep(0.02)
+
+
+def check(helper, idle):
+    sent.clear()
+    live.clear()
+    with tempfile.TemporaryDirectory() as d:
+        env = {"PATH": "/usr/bin:/bin", "HOME": d, "ASAN_OPTIONS": "hard_rss_limit_mb=4000:detect_leaks=0"}
+        log = open(d + "/log", "w+")
+        p = subprocess.Popen([helper, d], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env)
+        got = []
+        threading.Thread(target=lambda: got.extend(json.loads(line) for line in p.stdout), daemon=True).start()
+
+        def ask(**c):
+            p.stdin.write(json.dumps(c).encode() + b"\n")
+            p.stdin.flush()
+
+        got_ev = lambda name: [e for e in list(got) if e["ev"] == name]
+        ask(cmd="token", value="x")
+        until(lambda: live)
+        # nonsense from the gateway: none of it may end the helper
+        for junk in ("", "{", "[]", "null", '{"op":0}', '{"op":0,"t":"NOPE","d":7}'):
+            live[-1].say(junk)
+        for name in ("READY", "GUILD_CREATE", "CHANNEL_CREATE", "MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_ACK", "TYPING_START",
+                     "PRESENCE_UPDATE", "VOICE_STATE_UPDATE", "THREAD_LIST_SYNC", "MESSAGE_REACTION_ADD", "GUILD_MEMBERS_CHUNK", "CALL_CREATE", "CALL_DELETE"):
+            for shape in (None, 7, [], {}, {"id": 7, "channel_id": None, "guild_id": [], "user": "x"}):
+                event(name, shape)
+        friend = {"id": "2", "username": "ann"}
+        event("READY", {"session_id": "s", "user": {"id": "1", "username": "me"}, "users": [friend],
+                        "private_channels": [{"id": "5", "type": 1, "recipients": [friend], "last_message_id": "9"}], "guilds": []})
+        until(lambda: any(e["id"] == "5" for e in got_ev("chat")))
+        event("MESSAGE_CREATE", {"id": "10", "channel_id": "5", "content": "ж" * 200000, "author": friend})
+        until(lambda: any(len(e["text"]) == 200000 for e in got_ev("message")))
+        # several texts at once arrive as written
+        for i in range(8):
+            ask(cmd="send", chat="5", text=f"text {i}")
+        until(lambda: len(sent) == 8)
+        assert sent == [f"text {i}" for i in range(8)], sent
+        # waiting costs nothing, and stopping is still quick
+        ticks = lambda: sum(int(open(f"/proc/{p.pid}/task/{t}/status").read().split("voluntary_ctxt_switches:")[1].split()[0]) for t in os.listdir(f"/proc/{p.pid}/task"))
+        time.sleep(0.5)
+        before = ticks()
+        time.sleep(3)
+        waits = ticks() - before
+        ask(cmd="quit")
+        assert p.wait(10) == 0
+        log.seek(0)
+        text = log.read()
+        assert "Sanitizer" not in text and "runtime error" not in text, text[-4000:]
+        print(f"uc-discord: ok ({waits} wakeups in 3 s of nothing)")
+        assert waits <= 6 or not idle, waits
+
+
+if __name__ == "__main__":
+    server = Server(("127.0.0.1", int(sys.argv[1])), Discord)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    check(sys.argv[2], False)
+    check(sys.argv[3], True)

@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1181,6 +1182,10 @@ static void cmd_download(const char *file) {
 static pthread_mutex_t slots_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t slots_cv = PTHREAD_COND_INITIALIZER;
 static int slots = 6;
+/* texts go out in the order they were written, one at a time: whose turn it
+ * is, and the number the next one gets (given by the reading thread) */
+static unsigned long turn, next_turn;
+typedef struct { char *json; int text; unsigned long turn; } job_t;
 
 /* The people picked with @ ([{"text":"@Nick","id"}], in order) as Discord
  * mentions: each text becomes <@id>. A new string. */
@@ -1487,13 +1492,14 @@ static void *preview_dms(void *arg) {
 static void cmd_press(const char *chat, const char *msg, const char *custom_id, const char *app);
 
 static void *job(void *arg) {
-    char *json = arg;
-    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
-    free(json);
+    job_t j = *(job_t *)arg;
+    free(arg);
+    yyjson_doc *doc = yyjson_read(j.json, strlen(j.json), 0);
+    free(j.json);
     yyjson_val *c = yyjson_doc_get_root(doc);
     const char *cmd = uc_str(c, "cmd"), *chat = uc_str(c, "chat"), *msg = uc_str(c, "message");
     pthread_mutex_lock(&slots_mu);
-    while (slots == 0) pthread_cond_wait(&slots_cv, &slots_mu);
+    while (slots == 0 || (j.text && turn != j.turn)) pthread_cond_wait(&slots_cv, &slots_mu);
     slots--;
     pthread_mutex_unlock(&slots_mu);
     if (!strcmp(cmd, "history") && chat)
@@ -1535,7 +1541,8 @@ static void *job(void *arg) {
         cmd_send(chat, uc_str(c, "file") + 4, uc_str(c, "reply_to"));
     pthread_mutex_lock(&slots_mu);
     slots++;
-    pthread_cond_signal(&slots_cv);
+    if (j.text) turn++;
+    pthread_cond_broadcast(&slots_cv);
     pthread_mutex_unlock(&slots_mu);
     yyjson_doc_free(doc);
     return NULL;
@@ -1569,11 +1576,19 @@ long dc_rest(const char *method, const char *path, const char *json) {
 static pthread_mutex_t gwq_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *gwq[16];
 static int ngwq;
+/* ends the gateway loop's wait: something to send, or to stop */
+static int gw_wake = -1;
+
+static void wake_gw(void) {
+    uint64_t one = 1;
+    if (gw_wake >= 0 && write(gw_wake, &one, sizeof one) < 0) return;
+}
 
 void dc_gw_send(const char *json) {
     pthread_mutex_lock(&gwq_mu);
     if (ngwq < 16) gwq[ngwq++] = strdup(json);
     pthread_mutex_unlock(&gwq_mu);
+    wake_gw();
 }
 
 int dc_cmd(const char *cmd, yyjson_val *c) {
@@ -1582,10 +1597,19 @@ int dc_cmd(const char *cmd, yyjson_val *c) {
     for (size_t i = 0; i < sizeof slow / sizeof *slow; i++)
         if (!strcmp(cmd, slow[i])) {
             if (!*token) { uc_error("not logged in to Discord"); return 1; }
-            char *json = yyjson_val_write(c, 0, NULL);
+            job_t *j = malloc(sizeof *j);
+            j->json = yyjson_val_write(c, 0, NULL);
+            j->text = !strcmp(cmd, "send") || !strcmp(cmd, "send_gif");
+            j->turn = next_turn;
+            int text = j->text;
             pthread_t t;
-            if (json && pthread_create(&t, NULL, job, json) == 0) pthread_detach(t);
-            else free(json);
+            if (j->json && pthread_create(&t, NULL, job, j) == 0) {
+                pthread_detach(t);
+                next_turn += text;
+            } else {
+                free(j->json);
+                free(j);
+            }
             return 1;
         }
     if (!strcmp(cmd, "info") && uc_str(c, "chat")) { cmd_info(uc_str(c, "chat")); return 1; }
@@ -1689,8 +1713,12 @@ static void parse_guild(yyjson_val *g, yyjson_val *members) {
         if (!rid) continue;
         uint64_t *p = malloc(sizeof *p);
         *p = u64(uc_str(r, "permissions"));
+        free(mget(&x->roles, rid)); /* (a reconnect sends them again) */
         mput(&x->roles, rid, p);
-        if (uc_str(r, "name")) mput(&x->role_names, rid, strdup(uc_str(r, "name")));
+        if (uc_str(r, "name")) {
+            free(mget(&x->role_names, rid));
+            mput(&x->role_names, rid, strdup(uc_str(r, "name")));
+        }
     }
     /* my roles: from merged_members, or the guild's own member list */
     yyjson_val *mine = NULL;
@@ -1984,7 +2012,7 @@ enum { GW_AGAIN, GW_STOP, GW_FRESH };
 static int gw_session(int gen) {
     char url[400];
     int resuming = *session_id && *resume_url;
-    snprintf(url, sizeof url, "%s/?v=9&encoding=json", resuming ? resume_url : "wss://gateway.discord.gg");
+    snprintf(url, sizeof url, "%s/?v=9&encoding=json", resuming ? resume_url : GATEWAY);
     CURL *c = curl_easy_init();
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_USERAGENT, UA);
@@ -2111,9 +2139,11 @@ static int gw_session(int gen) {
             acked = 0;
             next_hb = now + interval;
         }
-        struct pollfd pfd = {.fd = sock, .events = POLLIN};
-        long wait = interval ? next_hb - now : 500;
-        poll(&pfd, 1, (int)(wait < 0 ? 0 : wait > 100 ? 100 : wait));
+        struct pollfd pfd[2] = {{.fd = sock, .events = POLLIN}, {.fd = gw_wake, .events = POLLIN}};
+        long wait = interval ? next_hb - now : 500, most = gw_wake >= 0 ? 5000 : 100;
+        poll(pfd, 2, (int)(wait < 0 ? 0 : wait > most ? most : wait));
+        uint64_t n;
+        if (pfd[1].revents && read(gw_wake, &n, sizeof n) < 0) continue;
     }
     free(msg.p);
     curl_easy_cleanup(c);
@@ -2140,6 +2170,7 @@ void dc_start(const char *tok, const char *d) {
     char files[4200];
     snprintf(files, sizeof files, "%s/files", dir);
     mkdir(files, 0700);
+    if (gw_wake < 0) gw_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     int gen = atomic_fetch_add(&gw_gen, 1) + 1;
     session_id[0] = 0;
     seq = -1;
@@ -2150,5 +2181,6 @@ void dc_start(const char *tok, const char *d) {
 void dc_stop(void) {
     dc_call_quit();
     atomic_fetch_add(&gw_gen, 1);
+    wake_gw();
     token[0] = 0;
 }

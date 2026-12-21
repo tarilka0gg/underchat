@@ -38,16 +38,22 @@ $(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h disc
 		-lcrypto -lcurl -lyyjson -lopus -lsodium -lpulse-simple -lpulse -lpthread -lm -lavcodec -lavutil -lswscale
 	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o
 
-# uc-telegram on a stand-in for TDLib, with the compiler's memory and thread
-# checks; never talks to Telegram
+# the helpers on stand-ins for TDLib and Discord's servers, with the
+# compiler's memory and thread checks; never talks to the real ones
 SAN = $(CC) -std=c11 -g -O1 -Wall -Wextra -Wno-unused-parameter $(TD_FLAGS)
 STUBBED = telegram/uc-telegram.c telegram/tgchats.c telegram/tgcall.c common/uc.c test/tdstub.c -lyyjson -lpthread
+CHECK_PORT = 47391
+FAKE_DC = '-DAPI="http://127.0.0.1:$(CHECK_PORT)"' '-DGATEWAY="ws://127.0.0.1:$(CHECK_PORT)"'
+DISCORD = discord/uc-discord.c discord/dcchat.c discord/dccall.c common/uc.c -lcurl -lcrypto -lyyjson -lpthread
 check:
 	@mkdir -p $(OUT)
 	$(SAN) -fsanitize=address,undefined -o $(OUT)/uc-telegram.asan $(STUBBED)
 	$(SAN) -fsanitize=thread -o $(OUT)/uc-telegram.tsan $(STUBBED)
 	python3 test/telegram.py $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan
-	rm -f $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan
+	$(SAN) $(FAKE_DC) -fsanitize=address,undefined -o $(OUT)/uc-discord.asan $(DISCORD)
+	$(SAN) $(FAKE_DC) -o $(OUT)/uc-discord.plain $(DISCORD)
+	python3 test/discord.py $(CHECK_PORT) $(OUT)/uc-discord.asan $(OUT)/uc-discord.plain
+	rm -f $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan $(OUT)/uc-discord.asan $(OUT)/uc-discord.plain
 
 clean:
 	rm -f $(OUT)/uc-telegram $(OUT)/uc-tgs $(OUT)/uc-discord $(OUT)/uc-dcvoice

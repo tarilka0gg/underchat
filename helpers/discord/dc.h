@@ -4,7 +4,11 @@
 #include "../common/uc.h"
 #include <stddef.h>
 
+/* (`make check` builds with others: a stand-in on this machine) */
+#ifndef API
 #define API "https://discord.com/api/v10"
+#define GATEWAY "wss://gateway.discord.gg"
+#endif
 #define UA "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
 typedef struct { char *p; size_t n; } buf;
@@ -19,7 +23,7 @@ void dc_stop(void);
 int dc_cmd(const char *cmd, yyjson_val *c);
 
 /* for calls (dccall.c) */
-/* send a gateway message (queued; goes out within ~0.1 s) */
+/* send a gateway message (queued; the gateway loop sends it) */
 void dc_gw_send(const char *json);
 /* our user id ("" before READY) */
 const char *dc_me(void);
