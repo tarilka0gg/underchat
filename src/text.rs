@@ -108,7 +108,8 @@ pub fn fit(s: &str, width: usize) -> String {
     out
 }
 
-/// Word-wrapped lines no wider than `width`; words longer than a line are cut.
+/// Word-wrapped lines no wider than `width`; a word longer than a line (a
+/// link, Chinese without spaces) goes on in the next ones.
 pub fn wrap(s: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
@@ -127,6 +128,20 @@ pub fn wrap(s: &str, width: usize) -> Vec<String> {
         for word in para.split_whitespace() {
             if !line.is_empty() && line.width() + 1 + word.width() > width {
                 lines.push(std::mem::take(&mut line));
+            }
+            if word.width() > width {
+                let (mut used, mut prev) = (0, None);
+                for ch in word.chars() {
+                    let w = char_cols(ch, prev);
+                    if used + w > width && !line.is_empty() {
+                        lines.push(std::mem::take(&mut line));
+                        used = 0;
+                    }
+                    line.push(ch);
+                    used += w;
+                    prev = Some(ch);
+                }
+                continue;
             }
             if !line.is_empty() {
                 line.push(' ');
@@ -148,6 +163,16 @@ mod tests {
         let row = "│ Математика      │   11   │";
         assert_eq!(wrap(row, 40), [row]);
         assert_eq!(wrap(row, 10), ["│ Математ…"]);
+    }
+
+    #[test]
+    fn a_long_word_goes_on_in_the_next_lines() {
+        assert_eq!(wrap("see https://a.bc/defghij ok", 10), ["see", "https://a.", "bc/defghij", "ok"]);
+        assert_eq!(wrap("你好世界你好", 5), ["你好", "世界", "你好"]);
+        assert_eq!(wrap("abcdefg hi", 5), ["abcde", "fg hi"]);
+        // a mark on the letter before it stays with it
+        assert_eq!(wrap("aaae\u{301}b", 4), ["aaae\u{301}", "b"]);
+        assert_eq!(wrap("你好", 1).len(), 2);
     }
 
     #[test]
