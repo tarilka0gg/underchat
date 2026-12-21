@@ -503,6 +503,9 @@ struct App {
     /// The chat the line belongs to (account, id), and the other chats' lines.
     writing_in: Option<(String, String)>,
     unsent: HashMap<(String, String), Unsent>,
+    /// The terminal's window has the keyboard (true where the terminal
+    /// doesn't tell): messages are only read then.
+    focused: bool,
     /// The line as it was before `E` or `f` took its place.
     aside: String,
     /// Lines scrolled up from the bottom of the history.
@@ -819,6 +822,10 @@ impl App {
     fn key(&mut self, k: Key) {
         if k == Key::CtrlC {
             self.quit = true;
+            return;
+        }
+        if let Key::Focus(on) = k {
+            self.focused = on;
             return;
         }
         // commands follow the key's place on the keyboard, whatever layout
@@ -3781,6 +3788,14 @@ impl App {
         }
     }
 
+    /// New messages in the open chat are read as they come, when they are
+    /// looked at: the window has the keyboard and isn't scrolled up.
+    fn read_open(&mut self) {
+        if self.focused && self.focus != Focus::List && self.scroll == 0 && matches!(self.screen, Screen::Chats) {
+            self.mark_read();
+        }
+    }
+
     fn mark_read(&mut self) {
         let Some(c) = self.current() else { return };
         let chat = &mut self.chats[c];
@@ -3873,7 +3888,6 @@ impl App {
                 self.chats.len() - 1
             }
         };
-        let open = self.current() == Some(ci) && self.focus == Focus::Input;
         let c = &mut self.chats[ci];
         c.title = body["title"].as_str().unwrap_or("").to_string();
         c.order = body["order"].as_i64().unwrap_or(0);
@@ -3886,10 +3900,6 @@ impl App {
         c.channel = body["channel"].as_bool().unwrap_or(false);
         c.voice = body["voice"].as_bool().unwrap_or(false);
         self.resort();
-        // a new message in the chat being read: mark it read right away
-        if open {
-            self.mark_read();
-        }
     }
 
     fn on_message(&mut self, account: &str, body: &Value) {
@@ -5864,6 +5874,7 @@ fn main() -> io::Result<()> {
         draft: text::Draft::default(),
         writing_in: None,
         unsent: HashMap::new(),
+        focused: true,
         aside: String::new(),
         scroll: 0,
         held: None,
@@ -6019,6 +6030,7 @@ fn main() -> io::Result<()> {
         }
         if dirty {
             app.follow_chat();
+            app.read_open();
         }
         if app.pics.collect() {
             dirty = true;

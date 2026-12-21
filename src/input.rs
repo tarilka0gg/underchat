@@ -37,6 +37,8 @@ pub enum Key {
     CtrlK,
     /// SGR mouse: what happened, at the 1-based cell (column, row).
     Mouse(Mouse, u16, u16),
+    /// The terminal's window got the keyboard, or lost it.
+    Focus(bool),
     /// Bracketed paste, sent as one piece.
     Paste(String),
 }
@@ -49,9 +51,9 @@ pub enum Mouse {
     WheelDown,
 }
 
-/// Bracketed paste and SGR mouse reports on / off.
-pub const PASTE_ON: &[u8] = b"\x1b[?2004h\x1b[?1000h\x1b[?1006h";
-pub const PASTE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1000l\x1b[?2004l";
+/// Bracketed paste, SGR mouse and window focus reports on / off.
+pub const PASTE_ON: &[u8] = b"\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1004h";
+pub const PASTE_OFF: &[u8] = b"\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?2004l";
 
 /// `\x1b[<b;x;yM` (press) or `m` (release): the key and the bytes used.
 fn mouse(b: &[u8]) -> (Option<Key>, usize) {
@@ -168,6 +170,8 @@ fn decode_one(b: &[u8], keys: &mut Vec<Key>) -> usize {
         [0x1b, b'[', b'C', ..] => (Some(Key::Right), 3),
         [0x1b, b'[', b'D', ..] => (Some(Key::Left), 3),
         [0x1b, b'[', b'Z', ..] => (Some(Key::BackTab), 3),
+        [0x1b, b'[', b'I', ..] => (Some(Key::Focus(true)), 3),
+        [0x1b, b'[', b'O', ..] => (Some(Key::Focus(false)), 3),
         [0x1b, b'[', b'5', b'~', ..] => (Some(Key::PageUp), 4),
         [0x1b, b'[', b'6', b'~', ..] => (Some(Key::PageDown), 4),
         [0x1b, b'[', b'H', ..] | [0x1b, b'O', b'H', ..] => (Some(Key::Home), 3),
@@ -226,7 +230,7 @@ mod tests {
     #[test]
     fn utf8_and_specials() {
         assert_eq!(decode("ї\x7f\r".as_bytes()), vec![Key::Char('ї'), Key::Backspace, Key::Enter]);
-        assert_eq!(decode(b"\x1b[A\x1b"), vec![Key::Up, Key::Esc]);
+        assert_eq!(decode(b"\x1b[A\x1b[O\x1b[I\x1b"), vec![Key::Up, Key::Focus(false), Key::Focus(true), Key::Esc]);
         assert_eq!(
             decode(b"\x1b[1;5D\x1b[1;3C\x1b[3~\x01\x05\x17\x0b"),
             vec![Key::WordLeft, Key::WordRight, Key::Delete, Key::Home, Key::End, Key::CtrlW, Key::CtrlK]
