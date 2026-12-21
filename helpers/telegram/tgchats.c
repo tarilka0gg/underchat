@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <locale.h>
 #include <wchar.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,9 @@ static chat_t *chats;
 static size_t nchats, capchats;
 static user_t *users;
 static size_t nusers, capusers;
+static pthread_mutex_t known_mu = PTHREAD_MUTEX_INITIALIZER;
+void tg_lock(void) { pthread_mutex_lock(&known_mu); }
+void tg_unlock(void) { pthread_mutex_unlock(&known_mu); }
 static bool ready;
 
 static int64_t int64_of(yyjson_val *v) {
@@ -1013,10 +1017,13 @@ void tg_cmd_press(int64_t chat, int64_t msg, const char *data) {
  * event */
 void tg_cmd_commands(const char *uichat) {
     int64_t chat = strtoll(uichat, NULL, 10);
+    tg_lock();
     chat_t *c = chat_get(chat, false);
+    int64_t user = c && c->kind == 'u' ? c->kind_id : 0;
+    tg_unlock();
     char req[300];
-    if (c && c->kind == 'u') {
-        snprintf(req, sizeof req, "{\"@type\":\"getUserFullInfo\",\"@extra\":\"cmds:%s\",\"user_id\":%" PRId64 "}", uichat, c->kind_id);
+    if (user) {
+        snprintf(req, sizeof req, "{\"@type\":\"getUserFullInfo\",\"@extra\":\"cmds:%s\",\"user_id\":%" PRId64 "}", uichat, user);
         td_send(tg_client, req);
     }
 }
@@ -1817,7 +1824,9 @@ void tg_cmd_send(int64_t chat, int32_t topic, const char *text, int64_t reply_to
     yyjson_mut_val *content = yyjson_mut_obj(d);
     yyjson_mut_obj_add_str(d, content, "@type", "inputMessageText");
     yyjson_mut_val *ft = formatted(d, text);
+    tg_lock();
     add_mentions(d, ft, text, mentions);
+    tg_unlock();
     yyjson_mut_obj_add_val(d, content, "text", ft);
     send_content(d, content, chat, topic, reply_to);
 }
@@ -1873,7 +1882,9 @@ void tg_cmd_members(const char *uichat, const char *query) {
     int64_t chat = strtoll(uichat, NULL, 10);
     if (chat > 0) {
         /* a person's chat: them */
+        tg_lock();
         emit_members(uichat, query, &chat, 1);
+        tg_unlock();
         return;
     }
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
@@ -2000,7 +2011,9 @@ static void ask_inline(const char *uichat, const char *bot, int64_t bot_id, cons
 
 /* more of a bot's results (the picker scrolled to the end) */
 void tg_cmd_inline_more(const char *uichat, const char *bot, const char *query, const char *offset) {
+    tg_lock();
     int64_t id = known_bot(bot);
+    tg_unlock();
     if (id && offset && *offset) ask_inline(uichat, bot, id, query, offset);
 }
 
@@ -2228,12 +2241,16 @@ void tg_cmd_delete(int64_t chat, int64_t message, bool revoke) {
 
 /* A chat's bio / description for the right pane: an `info` event. */
 void tg_cmd_info(int64_t chat) {
+    tg_lock();
     chat_t *c = chat_get(chat, false);
-    if (!c || !c->kind) return;
-    const char *fn = c->kind == 'u' ? "getUserFullInfo" : c->kind == 'b' ? "getBasicGroupFullInfo" : "getSupergroupFullInfo";
-    const char *field = c->kind == 'u' ? "user_id" : c->kind == 'b' ? "basic_group_id" : "supergroup_id";
+    char kind = c ? c->kind : 0;
+    int64_t of = c ? c->kind_id : 0;
+    tg_unlock();
+    if (!kind) return;
+    const char *fn = kind == 'u' ? "getUserFullInfo" : kind == 'b' ? "getBasicGroupFullInfo" : "getSupergroupFullInfo";
+    const char *field = kind == 'u' ? "user_id" : kind == 'b' ? "basic_group_id" : "supergroup_id";
     char req[200];
-    snprintf(req, sizeof req, "{\"@type\":\"%s\",\"%s\":%" PRId64 ",\"@extra\":\"info:%" PRId64 "\"}", fn, field, c->kind_id, chat);
+    snprintf(req, sizeof req, "{\"@type\":\"%s\",\"%s\":%" PRId64 ",\"@extra\":\"info:%" PRId64 "\"}", fn, field, of, chat);
     td_send(tg_client, req);
 }
 

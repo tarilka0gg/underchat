@@ -144,6 +144,13 @@ static void on_me(yyjson_val *u) {
     uc_auth("ready", "name", name, "id", id, NULL);
 }
 
+static bool update(const char *t, yyjson_val *o, const char *extra) {
+    tg_lock();
+    bool known = tg_update(t, o, extra);
+    tg_unlock();
+    return known;
+}
+
 static void *td_loop(void *arg) {
     (void)arg;
     bool logging_out = false;
@@ -174,7 +181,7 @@ static void *td_loop(void *arg) {
             exit(1);
         } else if (!strcmp(t, "error") && extra && (!strncmp(extra, "mem:", 4) || !strncmp(extra, "inl:", 4) || !strncmp(extra, "inr:", 4) || !strncmp(extra, "inh:", 4) || !strcmp(extra, "vote") || !strcmp(extra, "press") || !strncmp(extra, "cmds:", 5))) {
             /* @ lists, inline bots, votes: no answer is an answer */
-            tg_update(t, o, extra);
+            update(t, o, extra);
         } else if (!strcmp(t, "error") && extra && strcmp(extra, "quiet") && strncmp(extra, "full:", 5) && strcmp(extra, "ctx") && strncmp(extra, "info:", 5) && strncmp(extra, "stk:", 4) && strcmp(extra, "refetch") && strcmp(extra, "emoji")) {
             const char *msg = uc_str(o, "message");
             if (msg && !strcmp(msg, "PHONE_CODE_INVALID")) uc_error("wrong code, try again");
@@ -191,9 +198,11 @@ static void *td_loop(void *arg) {
             if (!chats_started) {
                 chats_started = true;
                 tg_call_init();
+                tg_lock();
                 tg_ready();
+                tg_unlock();
             }
-        } else if (!tg_update(t, o, extra)) {
+        } else if (!update(t, o, extra)) {
             tg_call_update(t, o);
         }
         yyjson_doc_free(doc);

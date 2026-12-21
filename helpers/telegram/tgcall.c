@@ -91,7 +91,9 @@ static void emit_call(int64_t id, int64_t user, bool incoming, const char *state
     yyjson_mut_obj_add_str(d, o, "ev", "call");
     yyjson_mut_obj_add_strcpy(d, o, "call", cid);
     yyjson_mut_obj_add_strcpy(d, o, "chat", chat);
+    tg_lock();
     yyjson_mut_obj_add_strcpy(d, o, "who", tg_user_name(user));
+    tg_unlock();
     yyjson_mut_obj_add_bool(d, o, "incoming", incoming);
     yyjson_mut_obj_add_str(d, o, "state", state);
     if (reason) yyjson_mut_obj_add_str(d, o, "reason", reason);
@@ -105,7 +107,9 @@ static void emit_call(int64_t id, int64_t user, bool incoming, const char *state
     yyjson_mut_obj_add_bool(d, me, "mic_off", my_mute);
     yyjson_mut_obj_add_bool(d, me, "sound_off", my_deaf);
     yyjson_mut_obj_add_strcpy(d, them, "id", chat);
+    tg_lock();
     yyjson_mut_obj_add_strcpy(d, them, "name", tg_user_name(user));
+    tg_unlock();
     yyjson_mut_obj_add_bool(d, them, "me", false);
     yyjson_mut_obj_add_bool(d, them, "mic_off", their_mic_off);
     yyjson_mut_arr_append(people, me);

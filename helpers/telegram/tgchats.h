@@ -8,6 +8,11 @@ extern int tg_client;
 
 /* Call once authorization is ready: sends the known chats and loads the list. */
 void tg_ready(void);
+/* The known chats and people: TDLib's thread changes them, commands and calls
+ * (other threads) read them. Held around tg_update, tg_ready and
+ * tg_user_name's result; the tg_cmd_ functions take it themselves. */
+void tg_lock(void);
+void tg_unlock(void);
 /* Handle a TDLib object; false when it isn't a chat/message one. */
 bool tg_update(const char *type, yyjson_val *obj, const char *extra);
 

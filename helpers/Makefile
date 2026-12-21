@@ -38,7 +38,18 @@ $(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h disc
 		-lcrypto -lcurl -lyyjson -lopus -lsodium -lpulse-simple -lpulse -lpthread -lm -lavcodec -lavutil -lswscale
 	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o
 
+# uc-telegram on a stand-in for TDLib, with the compiler's memory and thread
+# checks; never talks to Telegram
+SAN = $(CC) -std=c11 -g -O1 -Wall -Wextra -Wno-unused-parameter $(TD_FLAGS)
+STUBBED = telegram/uc-telegram.c telegram/tgchats.c telegram/tgcall.c common/uc.c test/tdstub.c -lyyjson -lpthread
+check:
+	@mkdir -p $(OUT)
+	$(SAN) -fsanitize=address,undefined -o $(OUT)/uc-telegram.asan $(STUBBED)
+	$(SAN) -fsanitize=thread -o $(OUT)/uc-telegram.tsan $(STUBBED)
+	python3 test/telegram.py $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan
+	rm -f $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan
+
 clean:
 	rm -f $(OUT)/uc-telegram $(OUT)/uc-tgs $(OUT)/uc-discord $(OUT)/uc-dcvoice
 
-.PHONY: all clean
+.PHONY: all check clean
