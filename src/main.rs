@@ -507,6 +507,10 @@ struct App {
     aside: String,
     /// Lines scrolled up from the bottom of the history.
     scroll: usize,
+    /// Scrolled up: the lowest line on the screen as (chat, message, line in
+    /// it) and the scroll it was at, so what is read stays put when messages
+    /// come, change or go below it.
+    held: Option<(String, String, usize, usize)>,
     quit: bool,
     screen: Screen,
     accounts: Vec<Account>,
@@ -3989,8 +3993,11 @@ impl App {
         let mut fwd_spots: Vec<(usize, Option<String>, String)> = Vec::new();
         let emoji_w = self.avatar_cols(1);
         let mut prev: Option<(&str, bool, i64)> = None;
+        // each message's first line
+        let mut firsts: Vec<usize> = Vec::with_capacity(c.messages.len());
         for (mi, m) in c.messages.iter().enumerate() {
             let first_line = lines.len();
+            firsts.push(first_line);
             // a header only when the sender changes or 5 minutes pass, as messengers do
             let same = prev.is_some_and(|(f, mine, t)| f == m.from && mine == m.mine && m.time - t < 300);
             if !same {
@@ -4210,6 +4217,16 @@ impl App {
         let room = input_row.saturating_sub(top_row + 1);
         // keep the picked message in view (its top when it is taller than the pane)
         let mut scroll = self.scroll;
+        // the line that was lowest stays lowest, whatever happened below it
+        if let Some((chat, msg, line, at)) = &self.held
+            && *at == scroll
+            && scroll > 0
+            && *chat == c.id
+            && let Some(i) = c.messages.iter().position(|m| m.id == *msg)
+        {
+            let next = firsts.get(i + 1).copied().unwrap_or(lines.len());
+            scroll = lines.len() - (firsts[i] + line + 1).min(next);
+        }
         if let Some((first, last)) = picked_lines {
             let total = lines.len();
             let end = total.saturating_sub(scroll);
@@ -4272,6 +4289,9 @@ impl App {
         // the history's real top: scrolling stops there (older messages load)
         self.hist_max = lines.len().saturating_sub(room);
         self.scroll = scroll.min(self.hist_max);
+        self.held = firsts.partition_point(|&f| f < end).checked_sub(1).filter(|_| self.scroll > 0).map(|i| {
+            (chat_id.clone(), c.messages[i].id.clone(), end - 1 - firsts[i], self.scroll)
+        });
         self.hits.quotes = quote_rows;
         self.hits.buttons = button_spots
             .into_iter()
@@ -5846,6 +5866,7 @@ fn main() -> io::Result<()> {
         unsent: HashMap::new(),
         aside: String::new(),
         scroll: 0,
+        held: None,
         quit: false,
         screen,
         accounts,
