@@ -4158,14 +4158,16 @@ impl App {
             t.begin();
         }
         self.animating = false;
-        let call_view = self.call_view && self.call.is_some();
-        self.no_pics = self.viewer.is_some() || self.picker.is_some() || call_view;
+        // a window too small for a box over it shows the chat alone
+        let fits = size.cols >= 16 && size.rows >= 8;
+        let call_view = fits && self.call_view && self.call.is_some();
+        self.no_pics = fits && (self.viewer.is_some() || self.picker.is_some() || call_view);
         self.draw_screen(out, size);
         self.no_pics = false;
-        if self.viewer.is_some() {
+        if fits && self.viewer.is_some() {
             self.draw_viewer(out, size);
         }
-        if self.picker.is_some() {
+        if fits && self.picker.is_some() {
             self.draw_picker(out, size);
         }
         if call_view {
