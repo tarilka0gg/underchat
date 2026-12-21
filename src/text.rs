@@ -26,8 +26,37 @@ impl Cols for String {
     }
 }
 
+/// Words from a network without what would steer the terminal (escape codes
+/// and other control characters); new lines stay, tabs become spaces.
+pub fn clean_str(s: &str) -> Option<String> {
+    let bad = |c: char| c.is_control() && c != '\n';
+    if !s.contains(bad) {
+        return None;
+    }
+    Some(s.replace("\r\n", "\n").replace('\t', "    ").replace(bad, ""))
+}
+
+/// Every text in an event, cleaned; what is not shown but handed back or
+/// opened (a button's data, a file's path) stays as it is.
+pub fn clean(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => {
+            if let Some(c) = clean_str(s) {
+                *s = c;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(clean),
+        Value::Object(o) => o.iter_mut().filter(|(k, _)| *k != "data" && *k != "path").for_each(|(_, v)| clean(v)),
+        _ => {}
+    }
+}
+
 /// `ch`'s columns after `prev`.
 fn char_cols(ch: char, prev: Option<char>) -> usize {
+    if ch == '\n' {
+        return 1; // `fit` shows it as a space
+    }
     if ch == '\u{fe0f}' {
         return usize::from(prev.is_some_and(|p| emoji_base(p) && p.width() == Some(1)));
     }
@@ -72,7 +101,7 @@ pub fn fit(s: &str, width: usize) -> String {
         if used + w > width {
             break;
         }
-        out.push(ch);
+        out.push(if ch == '\n' { ' ' } else { ch });
         used += w;
     }
     out.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
@@ -119,6 +148,14 @@ mod tests {
         let row = "│ Математика      │   11   │";
         assert_eq!(wrap(row, 40), [row]);
         assert_eq!(wrap(row, 10), ["│ Математ…"]);
+    }
+
+    #[test]
+    fn nothing_from_a_network_steers_the_terminal() {
+        let mut v = serde_json::json!({"text":"a\u{1b}]0;x\u{7}b\r\nc\td\u{9b}7m","n":1,"rows":[{"text":"\u{8}ok","data":"\u{1}"}],"path":"/a\u{1b}"});
+        clean(&mut v);
+        assert_eq!(v, serde_json::json!({"text":"a]0;xb\nc    d7m","n":1,"rows":[{"text":"ok","data":"\u{1}"}],"path":"/a\u{1b}"}));
+        assert_eq!(fit("a\nb", 4), "a b ");
     }
 
     #[test]

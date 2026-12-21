@@ -78,7 +78,8 @@ impl Hub {
                 let Ok(line) = line else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 let account = v["account"].as_str().unwrap_or("").to_string();
-                let body = if v["exit"].as_bool() == Some(true) { None } else { Some(v["ev"].clone()) };
+                let mut body = if v["exit"].as_bool() == Some(true) { None } else { Some(v["ev"].clone()) };
+                body.iter_mut().for_each(crate::text::clean);
                 if events.send(Event { account, body }).is_err() {
                     return;
                 }
