@@ -1,6 +1,6 @@
 /* uc-telegram: Telegram helper for chat, on TDLib's JSON interface.
- * Protocol: docs/PROTOCOL.md. Login flow follows nchat's tgchat (QR or phone,
- * then code, then 2FA password). */
+ * Protocol: docs/PROTOCOL.md. Login: QR or phone (then
+ * code, then 2FA password). */
 #define _GNU_SOURCE
 #include "../common/uc.h"
 #include "tgchats.h"

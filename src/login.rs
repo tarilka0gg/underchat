@@ -1,4 +1,4 @@
-//! Accounts screen and the login steps, as in nchat's setup: pick a network,
+//! Accounts screen and the login steps: pick a network,
 //! then QR code or phone number (+ code, + 2FA password), or a Discord token.
 
 use crate::accounts::{Account, State};
