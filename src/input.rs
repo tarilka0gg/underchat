@@ -80,10 +80,19 @@ const KEY_WAIT: Duration = Duration::from_millis(30);
 const PASTE_MAX: usize = 8 << 20;
 
 /// Keys pressed within `timeout` (empty when none).
+/// Something for the main loop from another thread ends the wait too.
 pub fn keys(timeout: Duration) -> Vec<Key> {
     let stdin = rustix::stdio::stdin();
     let ts = |t: Duration| Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos() as i64 };
-    if !matches!(poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&ts(timeout))), Ok(n) if n > 0) {
+    let woken = crate::wake::fd();
+    let mut fds = vec![PollFd::new(&stdin, PollFlags::IN)];
+    fds.extend(woken.as_ref().map(|w| PollFd::new(w, PollFlags::IN)));
+    // (a changed window size, SIGWINCH, ends it as well)
+    let _ = poll(&mut fds, Some(&ts(timeout)));
+    if fds.get(1).is_some_and(|f| !f.revents().is_empty()) {
+        crate::wake::clear();
+    }
+    if fds[0].revents().is_empty() {
         return Vec::new();
     }
     let ready = |t: Duration| matches!(poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&ts(t))), Ok(n) if n > 0);

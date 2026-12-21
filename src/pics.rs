@@ -564,6 +564,7 @@ impl Pics {
                     if tx.send((job.key, frame)).is_err() {
                         return;
                     }
+                    crate::wake::wake();
                 }
             });
         }

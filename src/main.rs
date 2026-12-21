@@ -18,6 +18,7 @@ mod probe;
 mod text;
 mod tiles;
 mod ui;
+mod wake;
 
 use crate::text::Cols;
 use accounts::{Account, State};
@@ -612,6 +613,12 @@ struct App {
     /// Chats whose topics / threads are shown under them: (account, chat).
     expanded: HashSet<(String, String)>,
 }
+
+/// How long a word in the bottom line stays, "typing…" without a new sign of
+/// it, and between two givings-back of freed memory.
+const STATUS_TIME: Duration = Duration::from_secs(8);
+const ACTION_TIME: Duration = Duration::from_secs(6);
+const TRIM_TIME: Duration = Duration::from_secs(30);
 
 impl App {
     fn tab_net(&self) -> Option<Net> {
@@ -2237,7 +2244,7 @@ impl App {
     /// every few seconds while it lasts; 6 s without one ends it).
     fn doing(&self, account: &str, chat: &str) -> Option<String> {
         let list = self.actions.get(&(account.to_string(), chat.to_string()))?;
-        let live: Vec<_> = list.iter().filter(|a| a.3.elapsed() < Duration::from_secs(6)).collect();
+        let live: Vec<_> = list.iter().filter(|a| a.3.elapsed() < ACTION_TIME).collect();
         let private = self.presence.contains_key(&(account.to_string(), chat.to_string()));
         match live.as_slice() {
             [] => None,
@@ -2252,7 +2259,7 @@ impl App {
         let mut gone = false;
         for list in self.actions.values_mut() {
             let n = list.len();
-            list.retain(|a| a.3.elapsed() < Duration::from_secs(6));
+            list.retain(|a| a.3.elapsed() < ACTION_TIME);
             gone |= list.len() != n;
         }
         self.actions.retain(|_, l| !l.is_empty());
@@ -3065,6 +3072,7 @@ impl App {
                 let tx = self.tx.clone();
                 emojipic::make(missing, true, move || {
                     let _ = tx.send(Event { account: "emoji".into(), body: Some(json!({ "ev": "emoji_ready" })) });
+                    wake::wake();
                 });
             }
             for (i, e) in shown {
@@ -5149,7 +5157,7 @@ impl App {
     /// Bottom line: a recent status message (or `left`) on the left, keys on the right.
     fn bottom(&self, out: &mut Vec<u8>, cols: usize, rows: usize, left: &str, hints: &str) {
         let mut left = match &self.status {
-            Some((m, at)) if at.elapsed() < Duration::from_secs(8) => format!("\x1b[39m{}", fit(m, cols.saturating_sub(hints.width() + 4))),
+            Some((m, at)) if at.elapsed() < STATUS_TIME => format!("\x1b[39m{}", fit(m, cols.saturating_sub(hints.width() + 4))),
             _ => left.to_string(),
         };
         // a call stays in view; the keys make room for it
@@ -5728,6 +5736,7 @@ fn main() -> io::Result<()> {
         eprintln!("{info}");
     }));
     let _screen = term::Screen::enter()?;
+    wake::on_new_size();
     let mut stdout = io::stdout();
     stdout.write_all(input::PASTE_ON)?;
     // what the terminal can show; UC_GRAPHICS=none|direct|zlib|shm overrides it
@@ -5841,6 +5850,7 @@ fn main() -> io::Result<()> {
             let tx = app.tx.clone();
             emojipic::make(missing, false, move || {
                 let _ = tx.send(Event { account: "emoji".into(), body: Some(json!({ "ev": "emoji_ready" })) });
+                wake::wake();
             });
         }
     }
@@ -5863,13 +5873,13 @@ fn main() -> io::Result<()> {
             });
         }
         // memory freed (pictures let go, chats closed) back to the system
-        if last_trim.elapsed() >= Duration::from_secs(30) {
+        if last_frame > last_trim && last_trim.elapsed() >= TRIM_TIME {
             last_trim = Instant::now();
             trim_malloc();
         }
         let size = term::size()?;
         // redraw once more when a status message runs out
-        let status_now = app.status.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(8));
+        let status_now = app.status.as_ref().is_some_and(|(_, at)| at.elapsed() < STATUS_TIME);
         // a font made larger or smaller changes the cells, not only how many
         // there are (as yt): the window's own figures win over the probe
         if last_size.is_some_and(|l| l != (size.cols, size.rows))
@@ -5891,7 +5901,17 @@ fn main() -> io::Result<()> {
         }
         // a playing animation wants its next frame on time
         let frame = Duration::from_millis(app.anim_delay);
-        let wait = if app.animating { frame.saturating_sub(last_frame.elapsed()).min(Duration::from_millis(50)) } else { Duration::from_millis(50) };
+        // asleep until a key, an event (they wake it), or the next thing due
+        let left = |since: Instant, after: Duration| after.saturating_sub(since.elapsed());
+        let due = [
+            app.animating.then(|| left(last_frame, frame)),
+            app.status.as_ref().filter(|_| status_shown).map(|s| left(s.1, STATUS_TIME)),
+            app.actions.values().flatten().map(|a| left(a.3, ACTION_TIME)).min(),
+            app.call.as_ref().filter(|c| c.since.is_some()).map(|_| left(last_frame, Duration::from_secs(1))),
+            (last_frame > last_trim).then(|| left(last_trim, TRIM_TIME)),
+            memstat.is_some().then(|| left(last_memstat, Duration::from_secs(5))),
+        ];
+        let wait = due.into_iter().flatten().min().map_or(Duration::from_secs(3600), |d| d + Duration::from_millis(1));
         let keys = input::keys(wait);
         dirty = !keys.is_empty() || (app.animating && last_frame.elapsed() >= frame);
         for k in keys {

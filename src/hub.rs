@@ -93,9 +93,12 @@ impl Hub {
                     crate::text::clean(&mut ev);
                     Some(ev)
                 };
-                events.send(Event { account, body }).is_ok()
+                let ok = events.send(Event { account, body }).is_ok();
+                crate::wake::wake();
+                ok
             });
             let _ = events.send(Event { account: String::new(), body: None });
+            crate::wake::wake();
         });
         Ok(Hub { out: Arc::new(Mutex::new(stream)) })
     }
