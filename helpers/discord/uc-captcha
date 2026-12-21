@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""uc-captcha: a small window with the captcha Discord asked for.
+
+usage: uc-captcha <sitekey> [rqdata]
+
+The person solves it; the answer (the captcha key) is printed on stdout and
+the window closes. Nothing is printed when the window is closed unsolved.
+Discord's captcha only works on discord.com pages, so the page is shown as
+one (WebKitGTK, GTK 4).
+"""
+import json
+import os
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("WebKit", "6.0")
+from gi.repository import GLib, Gtk, WebKit  # noqa: E402
+
+PAGE = """<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+ html,body{margin:0;height:100%;background:#211f1d;color:#ddd;font:15px sans-serif}
+ body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px}
+ #err{color:#e55;max-width:80%;text-align:center}
+</style>
+<script>
+ const SITEKEY = __SITEKEY__, RQDATA = __RQDATA__;
+ function done(t){ window.webkit.messageHandlers.done.postMessage(t); }
+ function fail(e){ document.getElementById('err').textContent = 'captcha: ' + e; }
+ function go(){
+  try {
+   const id = hcaptcha.render('box', {sitekey: SITEKEY, theme: 'dark',
+     callback: done, 'error-callback': fail, 'expired-callback': () => {}});
+   if (RQDATA) hcaptcha.setData(id, {rqdata: RQDATA});
+  } catch (e) { fail(e); }
+ }
+</script>
+<script src="https://js.hcaptcha.com/1/api.js?render=explicit&onload=go&recaptchacompat=off" async defer></script>
+</head><body>
+ <div>Discord wants a captcha before this login. Solve it to continue.</div>
+ <div id="box"></div>
+ <div id="err"></div>
+</body></html>
+"""
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    sitekey = sys.argv[1]
+    rqdata = sys.argv[2] if len(sys.argv) > 2 else ""
+    page = PAGE.replace("__SITEKEY__", json.dumps(sitekey)).replace("__RQDATA__", json.dumps(rqdata))
+
+    app = Gtk.Application(application_id=None)
+    answer = []
+
+    def activate(app):
+        win = Gtk.ApplicationWindow(application=app, title="chat: Discord captcha")
+        win.set_default_size(520, 640)
+        view = WebKit.WebView()
+        ucm = view.get_user_content_manager()
+        ucm.register_script_message_handler("done", None)
+
+        def on_done(_ucm, value):
+            answer.append(value.to_string())
+            win.close()
+
+        ucm.connect("script-message-received::done", on_done)
+        # shown as a discord.com page: the captcha refuses other sites
+        view.load_html(page, "https://discord.com/login")
+        win.set_child(view)
+        win.present()
+        shot = os.environ.get("UC_CAPTCHA_SNAPSHOT")
+        if shot:
+            # tests: a picture of the window after a while, then close
+            def snap():
+                def got(v, res):
+                    v.get_snapshot_finish(res).save_to_png(shot)
+                    win.close()
+                view.get_snapshot(WebKit.SnapshotRegion.VISIBLE, WebKit.SnapshotOptions.NONE, None, got)
+                return False
+            GLib.timeout_add_seconds(12, snap)
+
+    app.connect("activate", activate)
+    app.run([])
+    if answer and answer[0]:
+        print(answer[0], flush=True)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

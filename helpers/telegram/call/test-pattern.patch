@@ -1,0 +1,43 @@
+--- a/tgcalls/VideoCaptureInterfaceImpl.cpp
++++ b/tgcalls/VideoCaptureInterfaceImpl.cpp
+@@ -1,4 +1,5 @@
+ #include "VideoCaptureInterfaceImpl.h"
++#include "FakeVideoTrackSource.h"
+ 
+ #include "VideoCapturerInterface.h"
+ #include "Manager.h"
+@@ -9,7 +10,11 @@
+ namespace tgcalls {
+ 
+ VideoCaptureInterfaceObject::VideoCaptureInterfaceObject(std::string deviceId, bool isScreenCapture, std::shared_ptr<PlatformContext> platformContext, Threads &threads)
+-: _videoSource(PlatformInterface::SharedInstance()->makeVideoSource(threads.getMediaThread(), threads.getWorkerThread())) {
++: _videoSource(deviceId == "uc_test_pattern"
++	? webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>(FakeVideoTrackSource::create(FrameSource::chess())())
++	: PlatformInterface::SharedInstance()->makeVideoSource(threads.getMediaThread(), threads.getWorkerThread())) {
++	// underchat: "uc_test_pattern" is a moving chessboard instead of a
++	// camera, for testing calls without one
+ 	_platformContext = platformContext;
+ 
+ 	switchToDevice(deviceId, isScreenCapture);
+@@ -38,6 +43,11 @@
+ }
+ 
+ void VideoCaptureInterfaceObject::switchToDevice(std::string deviceId, bool isScreenCapture) {
++    if (deviceId == "uc_test_pattern") {
++        // the chessboard makes its own frames: no capturer
++        _videoCapturer = nullptr;
++        return;
++    }
+     if (_videoCapturer) {
+ 		_videoCapturer->setUncroppedOutput(nullptr);
+     }
+@@ -137,6 +147,9 @@
+ void VideoCaptureInterfaceObject::setOutput(std::shared_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> sink) {
+ 	if (_videoCapturer) {
+ 		_videoCapturer->setUncroppedOutput(sink);
++	} else if (_videoSource && sink) {
++		// the test pattern has no capturer: its frames straight from the source
++		_videoSource->AddOrUpdateSink(sink.get(), rtc::VideoSinkWants());
+ 	}
+ 	_currentUncroppedSink = sink;
+ }

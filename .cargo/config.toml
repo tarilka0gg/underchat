@@ -1,0 +1,6 @@
+# Built for x86-64-v3 CPUs (Haswell, 2013, and newer: AVX2, FMA, SSE4.1's
+# rounding): the picture code rounds and resizes a lot, and on the x86-64
+# baseline every round() is a software call (GIFs playing took 37 % of a core,
+# 21 % with this). For an older CPU, remove this file or set target-cpu lower.
+[build]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
