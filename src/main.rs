@@ -493,6 +493,15 @@ struct Unsent {
     aside: String,
 }
 
+/// A search in the open chat (`/`).
+struct Find {
+    text: text::Draft,
+    /// Still being typed.
+    typing: bool,
+    /// Loads of older messages made for it, while it looks further back.
+    looking: Option<u8>,
+}
+
 struct App {
     chats: Vec<Chat>,
     tab: usize,
@@ -553,6 +562,9 @@ struct App {
     custom_emoji: HashMap<(String, String), model::Media>,
     /// Looking for an answered message in older history: (account, chat, id, loads).
     jump: Option<(String, String, String, u8)>,
+    /// `/` in an open chat, and the links of a message to pick one from.
+    find: Option<Find>,
+    links: Option<(Vec<String>, usize)>,
     /// Online state by (account, user id): ("online"|"offline"|"recently"|
     /// "week"|"month"|"long", last seen). A private chat's id is the user's.
     presence: HashMap<(String, String), (String, i64)>,
@@ -830,13 +842,14 @@ impl App {
         }
         // commands follow the key's place on the keyboard, whatever layout
         // is on (Ukrainian й is q); typing keeps the letters
+        let finding = self.find.as_ref().is_some_and(|f| f.typing);
         let typing = self.picker.as_ref().is_some_and(|p| p.search.is_some())
             || matches!(self.screen, Screen::Login(_))
             || (matches!(self.screen, Screen::Chats)
                 && self.picker.is_none()
                 && self.viewer.is_none()
                 && !self.help
-                && (self.focus == Focus::Input || self.search.is_some()));
+                && (self.focus == Focus::Input || self.search.is_some() || finding));
         let k = if typing { k } else { latin_key(k) };
         if let Some(id) = self.confirm_delete.take() {
             if matches!(k, Key::Char('D' | 'y' | 'Y')) {
@@ -852,6 +865,10 @@ impl App {
         }
         if self.reacting.is_some() {
             self.react_key(k);
+            return;
+        }
+        if self.links.is_some() {
+            self.link_key(k);
             return;
         }
         if let Some((msg, sel)) = self.button_pick.clone() {
@@ -893,6 +910,10 @@ impl App {
             if matches!(self.screen, Screen::Chats) {
                 self.mouse(m, usize::from(x), usize::from(y));
             }
+            return;
+        }
+        if finding && matches!(self.screen, Screen::Chats) && self.focus == Focus::Chat {
+            self.find_key(k);
             return;
         }
         if k == Key::Char('?') && matches!(self.screen, Screen::Chats) && self.focus != Focus::Input && self.search.is_none() {
@@ -2183,8 +2204,17 @@ impl App {
         match k {
             Key::Esc if self.msel.is_some() => {
                 self.msel = None;
+                self.find = None;
                 self.scroll = 0;
             }
+            Key::Char('/') => {
+                self.jump = None;
+                self.find = Some(Find { text: text::Draft::default(), typing: true, looking: None });
+            }
+            Key::Char('n') => self.find_next(true),
+            Key::Char('N') => self.find_next(false),
+            Key::Char('y') => self.copy_message(),
+            Key::Char('L') => self.open_message_link(),
             Key::Esc | Key::Char('q' | 'h') | Key::Left | Key::Backspace => self.focus = Focus::List,
             // enter on a picked picture opens it, else writes
             Key::Enter if self.picked_media() => self.viewer = self.msel.clone(),
@@ -2349,6 +2379,154 @@ impl App {
         } else {
             self.jump = Some((account, chat, rid, loads + 1));
             self.load_history(c, true);
+        }
+    }
+
+    /// Typing what to look for: the newest message with it is picked as you
+    /// type; enter looks on in older ones when none loaded has it.
+    fn find_key(&mut self, k: Key) {
+        let Some(f) = &mut self.find else { return };
+        match k {
+            Key::Esc => {
+                self.find = None;
+                self.msel = None;
+                return;
+            }
+            Key::Enter => {
+                f.typing = false;
+                if f.text.trim().is_empty() {
+                    self.find = None;
+                } else if self.msel.is_none() {
+                    self.find_next(true);
+                }
+                return;
+            }
+            // the ones before and after, without ending the typing
+            Key::Up if !f.text.trim().is_empty() => return self.find_next(true),
+            Key::Down if !f.text.trim().is_empty() => return self.find_next(false),
+            Key::Char(c) => f.text.insert(c.encode_utf8(&mut [0; 4])),
+            Key::Paste(p) => f.text.insert(&p.replace('\n', " ")),
+            Key::Backspace => f.text.backspace(),
+            Key::Delete => f.text.delete(),
+            Key::Left => f.text.left(),
+            Key::Right => f.text.right(),
+            Key::Home => f.text.home(),
+            Key::End => f.text.end(),
+            Key::WordLeft => f.text.word_left(),
+            Key::WordRight => f.text.word_right(),
+            Key::CtrlW => f.text.delete_word(),
+            Key::CtrlU => f.text.clear(),
+            _ => return,
+        }
+        f.looking = None;
+        self.msel = self.find_from(None, true);
+        self.scroll = 0;
+    }
+
+    /// The next message with the searched words, older or newer than `at`
+    /// (None: from the newest).
+    fn find_from(&self, at: Option<usize>, older: bool) -> Option<String> {
+        let words = self.find.as_ref()?.text.trim().to_lowercase();
+        if words.is_empty() {
+            return None;
+        }
+        let msgs = &self.chats[self.current()?].messages;
+        let has = |m: &&Message| m.text.to_lowercase().contains(&words) || m.poll.as_ref().is_some_and(|p| p.question.to_lowercase().contains(&words));
+        let found = match (at, older) {
+            (Some(i), true) => msgs[..i].iter().rev().find(has),
+            (Some(i), false) => msgs[i + 1..].iter().find(has),
+            (None, _) => msgs.iter().rev().find(has),
+        };
+        found.map(|m| m.id.clone())
+    }
+
+    /// `n` / `N`: the next match, older or newer; older messages are loaded
+    /// until one has it.
+    fn find_next(&mut self, older: bool) {
+        let (Some(c), Some(f)) = (self.current(), &self.find) else {
+            self.say("nothing searched yet (/ looks for words in this chat)");
+            return;
+        };
+        let words = f.text.trim().to_string();
+        let msgs = &self.chats[c].messages;
+        let at = self.msel.as_ref().and_then(|id| msgs.iter().position(|m| m.id == *id));
+        if let Some(id) = self.find_from(at, older) {
+            self.msel = Some(id);
+            self.looking(None);
+            self.status = None;
+            return;
+        }
+        let loads = self.find.as_ref().and_then(|f| f.looking).unwrap_or(0);
+        if !older {
+            self.say(format!("no newer message with \"{words}\""));
+        } else if self.chats[c].history == History::Complete {
+            self.looking(None);
+            self.say(format!("no older message with \"{words}\""));
+        } else if loads >= 40 {
+            self.looking(None);
+            self.say(format!("not in {} messages back; n looks further", self.chats[c].messages.len()));
+        } else {
+            self.looking(Some(loads + 1));
+            self.say(format!("looking for \"{words}\" in older messages… ({})", self.chats[c].messages.len()));
+            if self.chats[c].history != History::Loading {
+                self.load_history(c, true);
+            }
+        }
+    }
+
+    fn looking(&mut self, loads: Option<u8>) {
+        if let Some(f) = &mut self.find {
+            f.looking = loads;
+        }
+    }
+
+    /// `y`: the picked (or newest) message's words onto the clipboard.
+    fn copy_message(&mut self) {
+        let Some(m) = self.picked_message() else { return };
+        let words = match &m.poll {
+            Some(p) => std::iter::once(p.question.as_str()).chain(p.options.iter().map(|o| o.text.as_str())).collect::<Vec<_>>().join("\n"),
+            None => m.caption().trim_end().to_string(),
+        };
+        if words.is_empty() {
+            self.say("no words in this message");
+            return;
+        }
+        let ok = copy_text(&words);
+        self.say(if ok { "copied" } else { "no clipboard tool (wl-copy)" });
+    }
+
+    /// `L`: open the picked (or newest) message's link; several: pick one.
+    fn open_message_link(&mut self) {
+        let Some(m) = self.picked_message() else { return };
+        let links = text::links(&m.text);
+        match links.as_slice() {
+            [] => self.say("no link in this message"),
+            [one] => {
+                open_link(one);
+                self.say(format!("opening {one}"));
+            }
+            _ => self.links = Some((links, 0)),
+        }
+    }
+
+    fn link_key(&mut self, k: Key) {
+        let Some((links, sel)) = &mut self.links else { return };
+        let n = links.len();
+        match k {
+            Key::Up | Key::Char('k') | Key::BackTab => *sel = (*sel + n - 1) % n,
+            Key::Down | Key::Char('j') | Key::Tab => *sel = (*sel + 1) % n,
+            Key::Enter | Key::Char('L') => {
+                let one = links[*sel].clone();
+                self.links = None;
+                open_link(&one);
+                self.say(format!("opening {one}"));
+            }
+            Key::Char('y') => {
+                let ok = copy_text(&links[*sel]);
+                self.links = None;
+                self.say(if ok { "copied" } else { "no clipboard tool (wl-copy)" });
+            }
+            _ => self.links = None,
         }
     }
 
@@ -2702,6 +2880,8 @@ impl App {
         }
         self.writing_in = now;
         self.msel = None;
+        self.find = None;
+        self.links = None;
         self.confirm_delete = None;
         self.button_pick = None;
         self.reacting = None;
@@ -3934,6 +4114,9 @@ impl App {
         let older = c.asked_at > 0;
         c.history = if older && c.messages.len() == c.asked_at { History::Complete } else { History::Loaded };
         self.continue_jump(ci);
+        if self.find.as_ref().is_some_and(|f| f.looking.is_some()) && self.current() == Some(ci) {
+            self.find_next(true);
+        }
         self.prefetch_files(ci);
     }
 
@@ -4299,9 +4482,11 @@ impl App {
         // the history's real top: scrolling stops there (older messages load)
         self.hist_max = lines.len().saturating_sub(room);
         self.scroll = scroll.min(self.hist_max);
-        self.held = firsts.partition_point(|&f| f < end).checked_sub(1).filter(|_| self.scroll > 0).map(|i| {
-            (chat_id.clone(), c.messages[i].id.clone(), end - 1 - firsts[i], self.scroll)
-        });
+        self.held = firsts
+            .partition_point(|&f| f < end)
+            .checked_sub(1)
+            .filter(|_| self.scroll > 0)
+            .map(|i| (chat_id.clone(), c.messages[i].id.clone(), end - 1 - firsts[i], self.scroll));
         self.hits.quotes = quote_rows;
         self.hits.buttons = button_spots
             .into_iter()
@@ -5105,6 +5290,14 @@ impl App {
                 extra.push(bar);
                 extra.push(format!("{DIM}←→ pick  enter put / take back  1-9 at once  esc close\x1b[0m"));
             }
+            if let Some((links, sel)) = &self.links {
+                let first = sel.saturating_sub(4);
+                for (i, l) in links.iter().enumerate().skip(first).take(5) {
+                    let line = fit(l, hist_w.saturating_sub(2)).trim_end().to_string();
+                    extra.push(if i == *sel { format!("{ACCENT}▌\x1b[0m\x1b[1m{line}\x1b[0m") } else { format!(" {line}") });
+                }
+                extra.push(format!("{DIM}↑↓ choose  enter open  y copy  esc close\x1b[0m"));
+            }
             if self.editing.is_some() {
                 extra.push(format!("{ACCENT}✎ changing your message\x1b[39m {DIM}(enter saves, esc keeps it as it was)\x1b[0m"));
             }
@@ -5130,18 +5323,21 @@ impl App {
             self.draw_history(out, ci, hist_x, hist_w, body.start, input_row - extra.len());
             let c = &self.chats[ci];
             // input line
-            let typing = self.focus == Focus::Input;
+            let finding = self.find.as_ref().filter(|f| f.typing && self.focus == Focus::Chat);
+            let typing = self.focus == Focus::Input || finding.is_some();
+            let line = finding.map_or(&self.draft, |f| &f.text);
             let prompt = match (typing, self.picking_file) {
+                _ if finding.is_some() => format!("{ACCENT}/\x1b[39m "),
                 (true, true) => format!("{ACCENT}file path ›\x1b[39m "),
                 (true, false) => format!("{ACCENT}›\x1b[39m "),
                 _ => format!("{DIM}›\x1b[39m "),
             };
             let room = hist_w.saturating_sub(if self.picking_file { 13 } else { 3 });
             // the part of the draft around the cursor, the cursor a reversed cell
-            let (shown, shown_w) = input_view(&self.draft, self.draft.cursor(), room, typing);
+            let (shown, shown_w) = input_view(line, line.cursor(), room, typing);
             // an inline bot with nothing asked yet: its hint where the words go
-            let bot_hint = self.inline_hint_now().filter(|_| self.inline_draft().is_some_and(|(_, q)| q.is_empty()));
-            let hint = if self.draft.is_empty() && !typing {
+            let bot_hint = self.inline_hint_now().filter(|_| finding.is_none() && self.inline_draft().is_some_and(|(_, q)| q.is_empty()));
+            let hint = if line.is_empty() && !typing {
                 format!("{DIM}enter to write\x1b[39m")
             } else if let Some(h) = &bot_hint {
                 let gap = if self.draft.ends_with(' ') { "" } else { " " };
@@ -5149,7 +5345,7 @@ impl App {
             } else {
                 shown
             };
-            let pad = room.saturating_sub(if self.draft.is_empty() && !typing { 14 } else { shown_w });
+            let pad = room.saturating_sub(if line.is_empty() && !typing { 14 } else { shown_w });
             let _ = write!(out, "\x1b[{input_row};{hist_x}H{INPUT_BG}{prompt}{hint} {}\x1b[0m", " ".repeat(pad));
 
             // info pane: the chat's picture, then its name
@@ -5234,6 +5430,8 @@ impl App {
         let hints = match (self.focus, self.search.is_some()) {
             (_, true) => "type to search  ↑↓ move  enter keep  esc clear",
             (Focus::List, _) => "enter open  / search  1-4 tabs  r reload  z size  a accounts  ? keys  q quit",
+            (Focus::Chat, _) if self.find.as_ref().is_some_and(|f| f.typing) => "type to search this chat  ↑↓ older / newer  enter keep  esc close",
+            (Focus::Chat, _) if self.find.is_some() => "n older  N newer  r answer  y copy  L open link  / search again  esc close",
             (Focus::Chat, _) if self.msel.is_some() => "r answer  t to the quoted  e react  E change  D delete  o open  ↑↓  esc  ? keys",
             (Focus::Chat, _) => "i write  ↑↓ pick  r answer  e react  E change  D delete  s stickers  w layout  ? keys",
             (Focus::Input, _) if self.picking_file => "type a path (tab completes)  enter pick it  esc cancel",
@@ -5533,6 +5731,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("w", "layout: list+chat+info → chat+info → chat alone"),
             ("e", "react to the picked message (or the newest): ←→ enter, 1-9"),
             ("+", "👍 on the picked message; again takes it back"),
+            ("/", "search this chat: ↑↓ or n / N older and newer (older messages load)"),
+            ("y", "copy the picked message (or the newest)"),
+            ("L", "open the message's link; several: pick one"),
             ("t", "go to the message the picked answer quotes (or click the quote)"),
             ("E", "change your message (the picked one, else your newest)"),
             ("D", "delete the picked message (asks first)"),
@@ -5692,12 +5893,15 @@ type KeySpot = (usize, usize, String);
 
 /// A link in the desktop's browser.
 fn open_link(url: &str) {
-    let _ = std::process::Command::new("xdg-open")
+    if let Ok(mut c) = std::process::Command::new("xdg-open")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        std::thread::spawn(move || c.wait());
+    }
 }
 
 /// Words onto the desktop's clipboard (Wayland, then X).
@@ -5904,6 +6108,8 @@ fn main() -> io::Result<()> {
         reacting: None,
         custom_emoji: HashMap::new(),
         jump: None,
+        find: None,
+        links: None,
         presence: HashMap::new(),
         actions: HashMap::new(),
         confirm_delete: None,

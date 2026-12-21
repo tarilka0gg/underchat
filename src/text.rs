@@ -52,6 +52,31 @@ pub fn clean(v: &mut serde_json::Value) {
     }
 }
 
+/// The web links in a text, each once, without the punctuation that ends
+/// the sentence around them.
+pub fn links(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in s.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '«' | '»' | '│')) {
+        let low = word.to_ascii_lowercase();
+        let Some(at) = ["https://", "http://", "www."].iter().filter_map(|p| low.find(p)).min() else { continue };
+        let mut link = &word[at..];
+        while let Some(last) = link.chars().next_back() {
+            // a closing bracket belongs to the link when it opened there
+            let close = |a: char| link.matches(last).count() > link.matches(a).count();
+            let cut = matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '…' | '*') || (last == ')' && close('(')) || (last == ']' && close('['));
+            if !cut {
+                break;
+            }
+            link = &link[..link.len() - last.len_utf8()];
+        }
+        let link = if link.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("www.")) { format!("https://{link}") } else { link.to_string() };
+        if link.len() > "https://".len() && !out.contains(&link) {
+            out.push(link);
+        }
+    }
+    out
+}
+
 /// `ch`'s columns after `prev`.
 fn char_cols(ch: char, prev: Option<char>) -> usize {
     if ch == '\n' {
@@ -173,6 +198,16 @@ mod tests {
         // a mark on the letter before it stays with it
         assert_eq!(wrap("aaae\u{301}b", 4), ["aaae\u{301}", "b"]);
         assert_eq!(wrap("你好", 1).len(), 2);
+    }
+
+    #[test]
+    fn links_in_a_text() {
+        assert_eq!(
+            links("see https://a.bc/x, (http://d.e/w_(f)) or www.g.hi. і ще https://a.bc/x"),
+            ["https://a.bc/x", "http://d.e/w_(f)", "https://www.g.hi"]
+        );
+        assert_eq!(links("[docs](https://a.bc/ї?q=1)!"), ["https://a.bc/ї?q=1"]);
+        assert!(links("no link: https:// www. ftp://x").is_empty());
     }
 
     #[test]
