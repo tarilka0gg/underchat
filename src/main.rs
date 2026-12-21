@@ -547,8 +547,8 @@ struct App {
     /// `/` search: the text being typed (Some while typing) and the filter.
     search: Option<String>,
     filter: String,
-    /// `?` help page open.
-    help: bool,
+    /// `?` help page open, and the line it starts at.
+    help: Option<usize>,
     /// The picture viewer: the message (of the open chat) shown over 90 %
     /// of the window.
     viewer: Option<String>,
@@ -564,6 +564,9 @@ struct App {
     jump: Option<(String, String, String, u8)>,
     /// `/` in an open chat, and the links of a message to pick one from.
     find: Option<Find>,
+    /// The first message that was new when the open chat was opened: a line
+    /// above it, and `u` goes there.
+    new_from: Option<String>,
     links: Option<(Vec<String>, usize)>,
     /// Online state by (account, user id): ("online"|"offline"|"recently"|
     /// "week"|"month"|"long", last seen). A private chat's id is the user's.
@@ -838,6 +841,9 @@ impl App {
         }
         if let Key::Focus(on) = k {
             self.focused = on;
+            if on && self.focus != Focus::List && self.scroll == 0 {
+                self.read_chat();
+            }
             return;
         }
         // commands follow the key's place on the keyboard, whatever layout
@@ -848,7 +854,7 @@ impl App {
             || (matches!(self.screen, Screen::Chats)
                 && self.picker.is_none()
                 && self.viewer.is_none()
-                && !self.help
+                && self.help.is_none()
                 && (self.focus == Focus::Input || self.search.is_some() || finding));
         let k = if typing { k } else { latin_key(k) };
         if let Some(id) = self.confirm_delete.take() {
@@ -895,9 +901,15 @@ impl App {
             self.viewer_key(k);
             return;
         }
-        if self.help {
-            // any key closes it
-            self.help = false;
+        if let Some(at) = self.help {
+            // any other key closes it (drawing keeps the line in range)
+            self.help = match k {
+                Key::Down | Key::Char('j') | Key::Mouse(Mouse::WheelDown, ..) => Some(at + 1),
+                Key::Up | Key::Char('k') | Key::Mouse(Mouse::WheelUp, ..) => Some(at.saturating_sub(1)),
+                Key::PageDown | Key::CtrlD | Key::Char(' ') => Some(at + self.page_size()),
+                Key::PageUp | Key::CtrlU => Some(at.saturating_sub(self.page_size())),
+                _ => None,
+            };
             return;
         }
         if self.call_view && self.call.is_some() && matches!(self.screen, Screen::Chats) {
@@ -917,7 +929,7 @@ impl App {
             return;
         }
         if k == Key::Char('?') && matches!(self.screen, Screen::Chats) && self.focus != Focus::Input && self.search.is_none() {
-            self.help = true;
+            self.help = Some(0);
             return;
         }
         if matches!(self.screen, Screen::Chats) && self.focus != Focus::Input && self.search.is_none() && self.call_key(&k) {
@@ -2211,6 +2223,10 @@ impl App {
                 self.jump = None;
                 self.find = Some(Find { text: text::Draft::default(), typing: true, looking: None });
             }
+            Key::Char('u') => match self.new_from.clone().filter(|id| self.current().is_some_and(|c| self.chats[c].messages.iter().any(|m| m.id == *id))) {
+                Some(id) => self.msel = Some(id),
+                None => self.say("nothing new here"),
+            },
             Key::Char('n') => self.find_next(true),
             Key::Char('N') => self.find_next(false),
             Key::Char('y') => self.copy_message(),
@@ -2839,7 +2855,7 @@ impl App {
                     self.jump_to_answered(Some(mi));
                 } else if self.current().is_some() {
                     self.focus = Focus::Input;
-                    self.mark_read();
+                    self.read_chat();
                 }
             }
         }
@@ -2881,6 +2897,7 @@ impl App {
         self.writing_in = now;
         self.msel = None;
         self.find = None;
+        self.new_from = None;
         self.links = None;
         self.confirm_delete = None;
         self.button_pick = None;
@@ -2903,7 +2920,7 @@ impl App {
             return;
         }
         self.focus = Focus::Chat;
-        self.mark_read();
+        self.read_chat();
     }
 
     /// Rows of the chat list (two per chat) or history lines on one page.
@@ -3857,6 +3874,7 @@ impl App {
         // it shows up when the network echoes it back
         h.send(cmd);
         self.msel = None;
+        self.new_from = None;
         self.scroll = 0;
     }
 
@@ -3966,6 +3984,19 @@ impl App {
         {
             self.load_history(c, true);
         }
+    }
+
+    /// Back at the chat: its messages are read, and where the new ones start
+    /// is kept.
+    fn read_chat(&mut self) {
+        if let Some(c) = self.current()
+            && self.chats[c].unread > 0
+        {
+            // (your own don't count as unread)
+            let theirs = self.chats[c].messages.iter().rev().filter(|m| !m.mine);
+            self.new_from = theirs.take(self.chats[c].unread as usize).last().map(|m| m.id.clone());
+        }
+        self.mark_read();
     }
 
     /// New messages in the open chat are read as they come, when they are
@@ -4192,7 +4223,13 @@ impl App {
             let first_line = lines.len();
             firsts.push(first_line);
             // a header only when the sender changes or 5 minutes pass, as messengers do
-            let same = prev.is_some_and(|(f, mine, t)| f == m.from && mine == m.mine && m.time - t < 300);
+            let new_here = self.new_from.as_deref() == Some(m.id.as_str());
+            if new_here {
+                let side = hist_w.saturating_sub(5) / 2;
+                lines.push(Line::Text(String::new()));
+                lines.push(Line::Text(format!("{}{DIM}{} new {}\x1b[0m", " ".repeat(gutter), "─".repeat(side), "─".repeat(side))));
+            }
+            let same = !new_here && prev.is_some_and(|(f, mine, t)| f == m.from && mine == m.mine && m.time - t < 300);
             if !same {
                 if !lines.is_empty() {
                     lines.push(Line::Text(String::new()));
@@ -5031,9 +5068,10 @@ impl App {
             }
             Screen::Chats => {}
         }
-        if self.help {
-            draw_help(out, body.start, body.end);
-            self.bottom(out, cols, rows, "keys", "any key closes");
+        if let Some(at) = self.help {
+            let (at, more) = draw_help(out, cols, body.start, body.end, at);
+            self.help = Some(at);
+            self.bottom(out, cols, rows, "keys", if more { "↑↓ the rest  any other key closes" } else { "any key closes" });
             return;
         }
         self.hits.list_w = list_w;
@@ -5732,6 +5770,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("e", "react to the picked message (or the newest): ←→ enter, 1-9"),
             ("+", "👍 on the picked message; again takes it back"),
             ("/", "search this chat: ↑↓ or n / N older and newer (older messages load)"),
+            ("u", "go to the first of the messages that were new"),
             ("y", "copy the picked message (or the newest)"),
             ("L", "open the message's link; several: pick one"),
             ("t", "go to the message the picked answer quotes (or click the quote)"),
@@ -5758,25 +5797,25 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-/// The help sections top to bottom, going on in a second column when the
-/// window is too short.
-fn draw_help(out: &mut Vec<u8>, top: usize, end: usize) {
-    let (mut row, mut x) = (top, 3);
-    for (title, keys) in HELP {
-        if row + keys.len() >= end && row > top {
-            (row, x) = (top, x + 64);
+/// The help sections top to bottom, going on in the next column where the
+/// window is wide enough; from line `at`, as far as there is more than fits.
+/// Gives the line it started at, and whether not all of it fits.
+fn draw_help(out: &mut Vec<u8>, cols: usize, top: usize, end: usize, at: usize) -> (usize, bool) {
+    let room = end.saturating_sub(top).max(1);
+    let lines: Vec<(&str, &str)> = HELP.iter().flat_map(|(title, keys)| std::iter::once((*title, "")).chain(keys.iter().copied()).chain([("", "")])).collect();
+    let lines = &lines[..lines.len() - 1];
+    let per_row = (cols.saturating_sub(3) / 64).clamp(1, lines.len().div_ceil(room));
+    let width = cols.saturating_sub(3) / per_row;
+    let at = at.min(lines.len().saturating_sub(room * per_row));
+    for (i, (k, what)) in lines.iter().skip(at).take(room * per_row).enumerate() {
+        let (row, x) = (top + i % room, 3 + i / room * width);
+        if what.is_empty() {
+            let _ = write!(out, "\x1b[{row};{x}H\x1b[1m{ACCENT}{k}\x1b[0m");
+        } else {
+            let _ = write!(out, "\x1b[{row};{}H{}{DIM}{}\x1b[0m", x + 2, fit(k, 22), fit(what, width.saturating_sub(26)));
         }
-        let _ = write!(out, "\x1b[{row};{x}H\x1b[1m{ACCENT}{title}\x1b[0m");
-        row += 1;
-        for (k, what) in *keys {
-            if row >= end {
-                break;
-            }
-            let _ = write!(out, "\x1b[{row};{}H{}{DIM}{what}\x1b[0m", x + 2, fit(k, 22));
-            row += 1;
-        }
-        row += 1;
     }
+    (at, lines.len() > room * per_row)
 }
 
 /// Rows `skip..skip+shown` of a text-drawn picture at the 0-based cell (`col`, `row`).
@@ -6099,7 +6138,7 @@ fn main() -> io::Result<()> {
         config: config::Config::load(),
         search: None,
         filter: String::new(),
-        help: false,
+        help: None,
         viewer: None,
         no_pics: false,
         playing: None,
@@ -6109,6 +6148,7 @@ fn main() -> io::Result<()> {
         custom_emoji: HashMap::new(),
         jump: None,
         find: None,
+        new_from: None,
         links: None,
         presence: HashMap::new(),
         actions: HashMap::new(),

@@ -165,6 +165,7 @@ is in `~/.local/share/underchat`; settings are in `~/.config/underchat`.
 | `r` | answer |
 | `/`, `n` `N` | search this chat, the next match older / newer |
 | `y`, `L` | copy the message, open its link |
+| `u` | the first new message |
 | `e`, `+` | react, 👍 |
 | `s` | stickers, GIFs, emoji |
 | `f`, `ctrl-v` | send a file, the clipboard's picture |
