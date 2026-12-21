@@ -50,7 +50,26 @@ for every window you open.
 
 The helpers speak JSON lines over stdin/stdout: see [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-## Build and install
+## Install from a release
+
+The [release archive](https://github.com/tarilka0gg/underchat/releases/latest)
+for Linux x86_64 has `chat`, its helpers and every library and tool they use
+(TDLib, WebRTC, FFmpeg, pango-view and the emoji font). It runs on distros with
+glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 and later), on CPUs
+from 2013 on (x86-64-v3), with the ALSA library (`libasound.so.2`: desktops
+have it) and PulseAudio or PipeWire for sound.
+
+```sh
+tar xf underchat-0.1.0-linux-x86_64.tar.xz
+underchat-0.1.0-linux-x86_64/install.sh
+chat
+```
+
+`install.sh` copies the folder to `~/.local/lib/underchat` and links
+`~/.local/bin/chat` to it. The Discord captcha window (rarely needed) uses the
+system's Python 3 with GTK 4 and WebKitGTK.
+
+## Build from source
 
 Linux only. You need:
 
@@ -72,7 +91,8 @@ The first run also builds TDLib and libdave into `~/.cache/underchat-build`,
 which takes a while; later runs reuse them.
 
 The release build targets x86-64-v3 (Haswell and newer, 2013+): see
-`.cargo/config.toml`.
+`.cargo/config.toml`. `release/make.sh` builds the release archive in an
+Ubuntu 24.04 container (podman).
 
 ## Signing in
 

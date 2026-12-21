@@ -5608,7 +5608,30 @@ fn poll_of(v: &Value) -> Option<model::Poll> {
     })
 }
 
+/// A release keeps the programs chat runs (ffmpeg, ffprobe, pango-view) in
+/// `tools/` beside it, and an emoji font with a fontconfig file there: they
+/// come first, for chat and its helpers.
+fn use_bundled_tools() {
+    let Some(tools) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("tools"))) else { return };
+    if !tools.is_dir() {
+        return;
+    }
+    let mut dirs = vec![tools.clone()];
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    let fonts = tools.join("fonts.conf");
+    // SAFETY: at the start of main, before any thread
+    unsafe {
+        if let Ok(path) = std::env::join_paths(dirs) {
+            std::env::set_var("PATH", path);
+        }
+        if fonts.is_file() && std::env::var_os("FONTCONFIG_FILE").is_none() {
+            std::env::set_var("FONTCONFIG_FILE", fonts);
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
+    use_bundled_tools();
     // the background process that runs the helpers for every window
     if std::env::args().nth(1).as_deref() == Some("--hub") {
         return hub::serve();

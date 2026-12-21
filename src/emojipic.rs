@@ -79,6 +79,8 @@ fn work() {
         // never shown, and two workers never share one
         let tmp = p.with_extension(format!("{:?}.tmp.png", std::thread::current().id()).replace(['(', ')'], ""));
         let ok = std::process::Command::new("pango-view")
+            // the emoji is UTF-8 whatever the person's locale
+            .env("LC_ALL", "C.UTF-8")
             .args(["--no-display", "-q", "--font=Noto Color Emoji 100", "--background=transparent", "--margin=0", "--text"])
             .arg(&e)
             .arg("-o")
