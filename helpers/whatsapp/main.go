@@ -329,6 +329,30 @@ func (a *app) logout() {
 	auth("logged_out")
 }
 
+// A command from the app, one a line.
+type command struct {
+	Cmd     string `json:"cmd"`
+	ID      string `json:"id"`
+	Method  string `json:"method"`
+	Phone   string `json:"phone"`
+	Chat    string `json:"chat"`
+	Text    string `json:"text"`
+	Before  string `json:"before"`
+	Limit   int    `json:"limit"`
+	Message string `json:"message"`
+	ReplyTo string `json:"reply_to"`
+	Path    string `json:"path"`
+	// the text under a file being sent; for an edit the app says here whether
+	// the message has a caption (true or false), which only Telegram needs
+	Caption any    `json:"caption"`
+	File    string `json:"file"`
+	Emoji   string `json:"emoji"`
+	On      *bool  `json:"on"`
+	Query   string `json:"query"`
+	// people picked with @: the text put in the line, and who
+	Mentions []mention `json:"mentions"`
+}
+
 func main() {
 	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: uc-whatsapp <dir>")
@@ -364,26 +388,7 @@ func main() {
 		if line == "" {
 			continue
 		}
-		var c struct {
-			Cmd     string `json:"cmd"`
-			ID      string `json:"id"`
-			Method  string `json:"method"`
-			Phone   string `json:"phone"`
-			Chat    string `json:"chat"`
-			Text    string `json:"text"`
-			Before  string `json:"before"`
-			Limit   int    `json:"limit"`
-			Message string `json:"message"`
-			ReplyTo string `json:"reply_to"`
-			Path    string `json:"path"`
-			Caption string `json:"caption"`
-			File    string `json:"file"`
-			Emoji   string `json:"emoji"`
-			On      *bool  `json:"on"`
-			Query   string `json:"query"`
-			// people picked with @: the text put in the line, and who
-			Mentions []mention `json:"mentions"`
-		}
+		var c command
 		if err := json.Unmarshal([]byte(line), &c); err != nil {
 			emitErr("bad json: %v", err)
 			continue
@@ -422,7 +427,8 @@ func main() {
 		case "send":
 			texts <- func() { a.cmdSend(c.Chat, c.Text, c.ReplyTo, c.Mentions, c.ID) }
 		case "send_file":
-			go a.cmdSendFile(c.Chat, c.Path, c.Caption, c.ReplyTo, c.ID)
+			caption, _ := c.Caption.(string)
+			go a.cmdSendFile(c.Chat, c.Path, caption, c.ReplyTo, c.ID)
 		case "read":
 			a.cmdRead(c.Chat, c.Message)
 		case "download":
