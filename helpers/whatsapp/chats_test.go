@@ -154,3 +154,32 @@ func TestStatusOnlyMovesOn(t *testing.T) {
 		t.Fatalf("status %q", r.status)
 	}
 }
+
+// Messages of the same second keep the order they came in (WhatsApp counts
+// whole seconds, and its ids are random).
+func TestSameSecondKeepsItsOrder(t *testing.T) {
+	a := testApp(t)
+	want := ""
+	for _, id := range []string{"9f", "03", "c1", "77", "0a", "e5"} {
+		put(t, a, id, 100, &waE2E.Message{Conversation: proto.String(id)})
+		want += id
+	}
+	ids := func(rs []msgRow) (s string) {
+		for _, r := range rs {
+			s += r.id
+		}
+		return
+	}
+	if got := ids(a.store.history(group, "", 50)); got != want {
+		t.Fatalf("all: %q, want %q", got, want)
+	}
+	if got := ids(a.store.history(group, "77", 2)); got != "03c1" {
+		t.Fatalf("before 77: %q", got)
+	}
+	if m, _ := a.store.lastMsg(group); m.id != "e5" {
+		t.Fatalf("last %q", m.id)
+	}
+	if m, _ := a.store.oldestMsg(group); m.id != "9f" {
+		t.Fatalf("oldest %q", m.id)
+	}
+}

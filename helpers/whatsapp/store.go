@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -95,14 +96,15 @@ func (d *db) getMsg(chat, id string) (msgRow, bool) {
 }
 
 // Up to `limit` messages older than message `before` ("" = the newest),
-// oldest first.
+// oldest first. Those of one second (WhatsApp counts no finer) stay in the
+// order they came in: their row numbers.
 func (d *db) history(chat, before string, limit int) []msgRow {
-	q := `SELECT ` + msgCols + ` FROM msgs WHERE chat = ? ORDER BY ts DESC, id DESC LIMIT ?`
+	q := `SELECT ` + msgCols + ` FROM msgs WHERE chat = ? ORDER BY ts DESC, rowid DESC LIMIT ?`
 	args := []any{chat, limit}
 	if before != "" {
 		if b, ok := d.getMsg(chat, before); ok {
-			q = `SELECT ` + msgCols + ` FROM msgs WHERE chat = ? AND (ts < ? OR (ts = ? AND id < ?)) ORDER BY ts DESC, id DESC LIMIT ?`
-			args = []any{chat, b.ts, b.ts, b.id, limit}
+			q = `SELECT ` + msgCols + ` FROM msgs WHERE chat = ? AND (ts < ? OR (ts = ? AND rowid < (SELECT rowid FROM msgs WHERE chat = ? AND id = ?))) ORDER BY ts DESC, rowid DESC LIMIT ?`
+			args = []any{chat, b.ts, b.ts, chat, b.id, limit}
 		}
 	}
 	rows, err := d.Query(q, args...)
@@ -116,17 +118,17 @@ func (d *db) history(chat, before string, limit int) []msgRow {
 			out = append(out, r)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ts < out[j].ts })
+	slices.Reverse(out)
 	return out
 }
 
 func (d *db) lastMsg(chat string) (msgRow, bool) {
-	r, err := scanMsg(d.QueryRow(`SELECT `+msgCols+` FROM msgs WHERE chat = ? ORDER BY ts DESC, id DESC LIMIT 1`, chat))
+	r, err := scanMsg(d.QueryRow(`SELECT `+msgCols+` FROM msgs WHERE chat = ? ORDER BY ts DESC, rowid DESC LIMIT 1`, chat))
 	return r, err == nil
 }
 
 func (d *db) oldestMsg(chat string) (msgRow, bool) {
-	r, err := scanMsg(d.QueryRow(`SELECT `+msgCols+` FROM msgs WHERE chat = ? ORDER BY ts ASC, id ASC LIMIT 1`, chat))
+	r, err := scanMsg(d.QueryRow(`SELECT `+msgCols+` FROM msgs WHERE chat = ? ORDER BY ts ASC, rowid ASC LIMIT 1`, chat))
 	return r, err == nil
 }
 

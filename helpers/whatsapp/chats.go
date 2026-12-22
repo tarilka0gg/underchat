@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -316,7 +317,12 @@ func (a *app) onHistory(h *waHistorySync.HistorySync) {
 		a.mu.Lock()
 		asked := a.asked[chat.String()]
 		a.mu.Unlock()
-		for _, hm := range conv.GetMessages() {
+		// the phone lists the newest first; kept in the order they were written
+		msgs := conv.GetMessages()
+		if n := len(msgs); n > 1 && msgs[0].GetMessage().GetMessageTimestamp() > msgs[n-1].GetMessage().GetMessageTimestamp() {
+			slices.Reverse(msgs)
+		}
+		for _, hm := range msgs {
 			wm := hm.GetMessage()
 			e, err := cli.ParseWebMessage(j, wm)
 			if err != nil {

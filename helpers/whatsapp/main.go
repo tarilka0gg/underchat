@@ -118,10 +118,11 @@ func (a *app) handle(evt any) {
 	switch e := evt.(type) {
 	case *events.Connected:
 		a.mu.Lock()
-		if a.dev.ID == nil || a.ready {
+		linked := a.dev != nil && a.dev.ID != nil
+		if !linked || a.ready {
 			a.mu.Unlock()
 			// a reconnect: online again, subscriptions again
-			if a.dev != nil && a.dev.ID != nil {
+			if linked {
 				go a.goOnline()
 			}
 			return
@@ -331,8 +332,15 @@ func main() {
 	}
 	a.store = st
 
+	// texts go out one at a time, in the order they were written
+	texts := make(chan func(), 1024)
+	go func() {
+		for send := range texts {
+			send()
+		}
+	}()
 	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	sc.Buffer(nil, 64<<20)
 	started := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -392,7 +400,7 @@ func main() {
 		case "history":
 			a.cmdHistory(c.Chat, c.Before, c.Limit)
 		case "send":
-			go a.cmdSend(c.Chat, c.Text, c.ReplyTo, c.Mentions)
+			texts <- func() { a.cmdSend(c.Chat, c.Text, c.ReplyTo, c.Mentions) }
 		case "send_file":
 			go a.cmdSendFile(c.Chat, c.Path, c.Caption, c.ReplyTo)
 		case "read":
