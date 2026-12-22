@@ -2,6 +2,7 @@
 //! Looks like yt/mcli; pictures will come through underlay.
 
 mod accounts;
+mod cli;
 mod config;
 mod devices;
 mod emoji;
@@ -1450,11 +1451,7 @@ impl App {
     fn start_helper(&mut self, id: &str) {
         let Some(a) = self.accounts.iter().find(|a| a.id == id) else { return };
         let (net, dir) = (a.net, a.dir());
-        // the Telegram helper has an app id built in; telegram.json overrides it
-        let start = match (net, accounts::telegram_app()) {
-            (Net::Telegram, Some((api_id, api_hash))) => json!({ "cmd": "start", "api_id": api_id, "api_hash": api_hash }),
-            _ => json!({ "cmd": "start" }),
-        };
+        let start = accounts::start_command(net);
         // the hub runs it, or catches this window up if it runs already
         self.hub.start(id, net, &dir, start);
         self.helpers.insert(id.to_string(), self.hub.helper(id));
@@ -4090,6 +4087,14 @@ impl App {
             self.unsorted = Some(self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone())));
         }
         let Some(net) = self.accounts.iter().find(|a| a.id == account).map(|a| a.net) else { return };
+        if body["gone"] == true {
+            // left, deleted or archived; one that is being read stays, at the end
+            let reading = self.focus != Focus::List && self.current().is_some_and(|c| self.chats[c].account == account && self.chats[c].id == id);
+            if !reading {
+                self.chats.retain(|c| c.account != account || (c.id != id && c.parent.as_deref() != Some(id)));
+                return;
+            }
+        }
         let last = body.get("last").filter(|l| l.is_object()).map(msg_from);
         let ci = match self.find_chat(account, id) {
             Some(ci) => ci,
@@ -6082,6 +6087,13 @@ fn main() -> io::Result<()> {
     // the background process that runs the helpers for every window
     if std::env::args().nth(1).as_deref() == Some("--hub") {
         return hub::serve();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        std::process::exit(cli::mcp());
+    }
+    // reading and sending from scripts, without the window
+    if matches!(std::env::args().nth(1).as_deref(), Some("--cli" | "cli")) {
+        std::process::exit(cli::run(std::env::args().skip(2).collect()));
     }
     tune_malloc();
     let (tx, rx): (Sender<Event>, Receiver<Event>) = channel();

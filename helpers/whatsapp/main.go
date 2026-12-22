@@ -50,6 +50,19 @@ func emitErr(format string, a ...any) {
 	emit(map[string]any{"ev": "error", "text": fmt.Sprintf(format, a...)})
 }
 
+// emitErrFor: the same, as the answer to the command with this id.
+func emitErrFor(id, format string, a ...any) {
+	emit(answer(id, map[string]any{"ev": "error", "text": fmt.Sprintf(format, a...)}))
+}
+
+// answer marks an event as (part of) the answer to a command with an id.
+func answer(id string, ev map[string]any) map[string]any {
+	if id != "" {
+		ev["for"] = id
+	}
+	return ev
+}
+
 // stderr logger at INFO level.
 type errLog struct {
 	mod string
@@ -144,6 +157,8 @@ func (a *app) handle(evt any) {
 		a.onMarkRead(e)
 	case *events.Message:
 		a.onMessage(e)
+	case *events.UndecryptableMessage:
+		a.onUnavailable(e)
 	case *events.HistorySync:
 		a.onHistory(e.Data)
 	case *events.ChatPresence:
@@ -351,6 +366,7 @@ func main() {
 		}
 		var c struct {
 			Cmd     string `json:"cmd"`
+			ID      string `json:"id"`
 			Method  string `json:"method"`
 			Phone   string `json:"phone"`
 			Chat    string `json:"chat"`
@@ -400,11 +416,13 @@ func main() {
 		case "logout":
 			a.logout()
 		case "history":
-			a.cmdHistory(c.Chat, c.Before, c.Limit)
+			a.cmdHistory(c.Chat, c.Before, c.Limit, c.ID)
+		case "search":
+			go a.cmdSearch(c.Chat, c.Query, c.Limit, c.ID)
 		case "send":
-			texts <- func() { a.cmdSend(c.Chat, c.Text, c.ReplyTo, c.Mentions) }
+			texts <- func() { a.cmdSend(c.Chat, c.Text, c.ReplyTo, c.Mentions, c.ID) }
 		case "send_file":
-			go a.cmdSendFile(c.Chat, c.Path, c.Caption, c.ReplyTo)
+			go a.cmdSendFile(c.Chat, c.Path, c.Caption, c.ReplyTo, c.ID)
 		case "read":
 			a.cmdRead(c.Chat, c.Message)
 		case "download":

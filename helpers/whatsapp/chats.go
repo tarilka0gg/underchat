@@ -125,6 +125,7 @@ func (a *app) msgEvent(r msgRow) map[string]any {
 		"text": text(r.msg), "time": r.ts, "sender": r.sender, "edited": r.edited,
 		"reactions": a.store.reactions(r.chat, r.id, func(s string) bool { return a.isMe(s) })}
 	if md := mediaOf(r); md != nil {
+		a.addPaths(md)
 		ev["media"] = md
 	}
 	if fw, from, where := forwardOf(r.msg); fw {
@@ -140,10 +141,7 @@ func (a *app) msgEvent(r msgRow) map[string]any {
 	}
 	// a poll: its question and options (votes are encrypted to the poll's
 	// author's phone: voting stays there)
-	if p := r.msg.GetPollCreationMessage(); p != nil || r.msg.GetPollCreationMessageV3() != nil {
-		if p == nil {
-			p = r.msg.GetPollCreationMessageV3()
-		}
+	if p := pollOf(r.msg); p != nil {
 		opts := []map[string]any{}
 		for i, o := range p.GetOptions() {
 			opts = append(opts, map[string]any{"id": strconv.Itoa(i), "text": o.GetOptionName(), "votes": 0, "percent": 0, "mine": false})
@@ -176,11 +174,43 @@ func (a *app) emitChat(jid string) {
 		// a WhatsApp channel: the list's channels section
 		ev["channel"] = true
 	}
-	if m, ok := a.store.lastMsg(jid); ok {
+	if rows := a.shown(jid, "", 1); len(rows) > 0 {
+		m := rows[0]
 		e := a.msgEvent(m)
 		ev["last"] = map[string]any{"id": m.id, "from": e["from"], "text": lastText(m), "time": m.ts, "mine": m.fromMe}
 	}
 	emit(ev)
+}
+
+// again: a second version of a message that is here already.
+func (a *app) again(r msgRow) bool {
+	of := copyOf(r.msg)
+	if of == "" {
+		return false
+	}
+	_, ok := a.store.getMsg(r.chat, of)
+	return ok
+}
+
+// shown: a chat's history without what is not shown: up to `limit` messages
+// older than `before`, oldest first.
+func (a *app) shown(chat, before string, limit int) []msgRow {
+	var out []msgRow
+	for len(out) < limit {
+		want := limit - len(out)
+		rows := a.store.history(chat, before, want)
+		if len(rows) == 0 {
+			break
+		}
+		before = rows[0].id
+		short := len(rows) < want
+		rows = slices.DeleteFunc(rows, a.again)
+		out = append(rows, out...)
+		if short {
+			break
+		}
+	}
+	return out
 }
 
 // The chat list's one line for a message.
@@ -256,14 +286,35 @@ func (a *app) take(e *events.Message) (msgRow, bool) {
 			}
 		}
 		return msgRow{}, false
+	case m.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT:
+		if a.secretEdit(chat.String(), e) {
+			return msgRow{}, false
+		}
 	case isControl(m):
 		return msgRow{}, false
+	case m == nil && e.SourceWebMsg.GetMessageStubType() == waWeb.WebMessageInfo_REVOKE:
+		// deleted before it came here
+		return msgRow{}, false
+	}
+	if e.IsViewOnce {
+		// whatsmeow took the wrapper off
+		m = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: m}}
 	}
 	if e.Info.PushName != "" && !e.Info.IsFromMe {
 		a.store.setName(sender.String(), e.Info.PushName)
 	}
 	r := msgRow{chat: chat.String(), id: e.Info.ID, sender: sender.String(), fromMe: e.Info.IsFromMe,
 		ts: e.Info.Timestamp.Unix(), push: e.Info.PushName, msg: m, edited: e.IsEdit}
+	if a.again(r) {
+		return msgRow{}, false
+	}
+	if text(m) == unknownText && kindOf(m) == "" {
+		stub := ""
+		if t := e.SourceWebMsg.GetMessageStubType(); t != waWeb.WebMessageInfo_UNKNOWN {
+			stub = " (" + t.String() + ")"
+		}
+		a.log.Infof("message %s can't be shown yet: %s%s", r.id, kindNames(m), stub)
+	}
 	if err := a.store.putMsg(r); err != nil {
 		a.log.Warnf("store message: %v", err)
 	}
@@ -283,6 +334,47 @@ func (a *app) onMessage(e *events.Message) {
 	}
 	emit(a.msgEvent(r))
 	a.emitChat(r.chat)
+}
+
+// secretEdit: a message changed with an edit that is encrypted once more;
+// true when that could be read and done.
+func (a *app) secretEdit(chat string, e *events.Message) bool {
+	cli := a.client()
+	target := e.Message.GetSecretEncryptedMessage().GetTargetMessageKey().GetID()
+	old, ok := a.store.getMsg(chat, target)
+	if cli == nil || !ok {
+		return false
+	}
+	ctx, cancel := ctx15()
+	defer cancel()
+	m, err := cli.DecryptSecretEncryptedMessage(ctx, e)
+	if err != nil {
+		a.log.Warnf("edit of %s: %v", target, err)
+		return false
+	}
+	if in := unwrap(m).GetProtocolMessage().GetEditedMessage(); in != nil {
+		m = in
+	}
+	if text(m) == unknownText && kindOf(m) == "" {
+		a.log.Infof("edit of %s can't be shown yet: %s", target, kindNames(m))
+		return false
+	}
+	old.msg, old.edited = m, true
+	a.store.putMsg(old)
+	emit(a.msgEvent(old))
+	return true
+}
+
+// onUnavailable: WhatsApp gives view-once messages to the phone alone, and
+// only says here that there was one.
+func (a *app) onUnavailable(e *events.UndecryptableMessage) {
+	if e.UnavailableType != events.UnavailableTypeViewOnce {
+		return
+	}
+	if _, ok := a.store.getMsg(a.canon(e.Info.Chat).String(), e.Info.ID); ok {
+		return
+	}
+	a.onMessage(&events.Message{Info: e.Info, Message: &waE2E.Message{}, IsViewOnce: true})
 }
 
 // History from the phone: once after linking, then on request.
@@ -354,56 +446,62 @@ func (a *app) onHistory(h *waHistorySync.HistorySync) {
 					a.store.setReaction(r.chat, r.id, a.canon(wj).String(), re.GetText())
 				}
 			}
-			if onDemand || asked {
+			if asked {
 				emit(a.msgEvent(r))
 			}
 		}
-		if onDemand || asked {
+		// (asked by a script alone: only kept, or an open window would show
+		// them without the ones between)
+		if asked {
 			emit(map[string]any{"ev": "history_done", "chat": chat.String()})
 		}
 		a.emitChat(chat.String())
 	}
 }
 
-func (a *app) cmdHistory(chat, before string, limit int) {
+func (a *app) cmdHistory(chat, before string, limit int, id string) {
 	if limit <= 0 {
 		limit = 50
 	}
-	a.mu.Lock()
-	a.asked[chat] = true
-	a.mu.Unlock()
-	rows := a.store.history(chat, before, limit)
+	rows := a.shown(chat, before, limit)
 	for _, r := range rows {
-		emit(a.msgEvent(r))
+		emit(answer(id, a.msgEvent(r)))
 	}
-	emit(map[string]any{"ev": "history_done", "chat": chat})
 	cli := a.client()
-	if cli == nil {
-		return
-	}
 	j, err := types.ParseJID(chat)
-	if err != nil {
+	// fewer than asked: ask the phone for older ones (they come later)
+	var oldest msgRow
+	ask := false
+	if cli != nil && err == nil && len(rows) < limit {
+		if o, ok := a.store.oldestMsg(chat); ok {
+			a.mu.Lock()
+			ask = a.requested[chat] != o.id
+			a.requested[chat] = o.id
+			a.mu.Unlock()
+			oldest = o
+		}
+	}
+	done := answer(id, map[string]any{"ev": "history_done", "chat": chat})
+	if id != "" && ask {
+		done["note"] = "that is all this computer has; older messages were asked from your phone, try again in a moment"
+	}
+	if id == "" {
+		// a window: what the phone sends later goes to it
+		a.mu.Lock()
+		a.asked[chat] = true
+		a.mu.Unlock()
+	}
+	emit(done)
+	if cli == nil || err != nil {
 		return
 	}
-	if j.Server == types.DefaultUserServer {
+	if id == "" && j.Server == types.DefaultUserServer {
 		a.mu.Lock()
 		a.watched[chat] = true
 		a.mu.Unlock()
 		go a.subscribe(j)
 	}
-	// fewer than asked: ask the phone for older ones (they come later)
-	if len(rows) < limit {
-		oldest, ok := a.store.oldestMsg(chat)
-		if !ok {
-			return
-		}
-		a.mu.Lock()
-		again := a.requested[chat] == oldest.id
-		a.requested[chat] = oldest.id
-		a.mu.Unlock()
-		if again {
-			return
-		}
+	if ask {
 		sender, _ := types.ParseJID(oldest.sender)
 		info := &types.MessageInfo{MessageSource: types.MessageSource{Chat: j, Sender: sender, IsFromMe: oldest.fromMe, IsGroup: j.Server == types.GroupServer},
 			ID: oldest.id, Timestamp: time.Unix(oldest.ts, 0)}
@@ -416,6 +514,29 @@ func (a *app) cmdHistory(chat, before string, limit int) {
 			}
 		}()
 	}
+}
+
+// cmdSearch: messages kept here that contain query, in a chat or ("") all.
+func (a *app) cmdSearch(chat, query string, limit int, id string) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := strings.ToLower(query)
+	rows, err := a.store.search(chat, limit, func(r msgRow) bool {
+		in := text(r.msg)
+		for _, o := range pollOf(r.msg).GetOptions() {
+			in += "\n" + o.GetOptionName()
+		}
+		return strings.Contains(strings.ToLower(in), q) && !a.again(r)
+	})
+	if err != nil {
+		emitErrFor(id, "search: %v", err)
+		return
+	}
+	for _, r := range rows {
+		emit(answer(id, a.msgEvent(r)))
+	}
+	emit(answer(id, map[string]any{"ev": "search_done", "note": "searched the messages this computer has; WhatsApp keeps the rest on your phone"}))
 }
 
 func jidOf(s string) (types.JID, bool) {
@@ -445,18 +566,18 @@ func (a *app) replyContext(chat, replyTo string) *waE2E.ContextInfo {
 }
 
 // send puts a message out and shows it (WhatsApp doesn't echo our own).
-func (a *app) send(chat string, m *waE2E.Message) {
+func (a *app) send(chat string, m *waE2E.Message, id string) {
 	cli := a.client()
 	j, ok := jidOf(chat)
 	if cli == nil || !ok {
-		emitErr("not connected")
+		emitErrFor(id, "not connected")
 		return
 	}
 	ctx, cancel := ctx15()
 	defer cancel()
 	resp, err := cli.SendMessage(ctx, j, m)
 	if err != nil {
-		emitErr("not sent: %v", err)
+		emitErrFor(id, "not sent: %v", err)
 		return
 	}
 	r := msgRow{chat: chat, id: resp.ID, sender: cli.Store.ID.ToNonAD().String(), fromMe: true, ts: resp.Timestamp.Unix(), msg: m, status: "sent"}
@@ -464,6 +585,9 @@ func (a *app) send(chat string, m *waE2E.Message) {
 	a.store.setStatus(chat, resp.ID, "sent")
 	a.store.upsertChat(chat, "", r.ts, 0, false)
 	emit(a.msgEvent(r))
+	if id != "" {
+		emit(answer(id, map[string]any{"ev": "sent", "chat": chat, "message": r.id}))
+	}
 	a.emitChat(chat)
 }
 
@@ -554,7 +678,7 @@ func withMentions(txt string, ms []mention) (string, []string) {
 	return out.String(), jids
 }
 
-func (a *app) cmdSend(chat, txt, replyTo string, ms []mention) {
+func (a *app) cmdSend(chat, txt, replyTo string, ms []mention, id string) {
 	txt, jids := withMentions(txt, ms)
 	ci := a.replyContext(chat, replyTo)
 	if len(jids) > 0 {
@@ -564,10 +688,10 @@ func (a *app) cmdSend(chat, txt, replyTo string, ms []mention) {
 		ci.MentionedJID = jids
 	}
 	if ci != nil {
-		a.send(chat, &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(txt), ContextInfo: ci}})
+		a.send(chat, &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(txt), ContextInfo: ci}}, id)
 		return
 	}
-	a.send(chat, &waE2E.Message{Conversation: proto.String(txt)})
+	a.send(chat, &waE2E.Message{Conversation: proto.String(txt)}, id)
 }
 
 // cmdMembers: who in the chat matches query (for @), a "members" event.
@@ -610,15 +734,15 @@ func (a *app) cmdMembers(chat, query string) {
 	emit(map[string]any{"ev": "members", "chat": chat, "query": query, "people": people})
 }
 
-func (a *app) cmdSendFile(chat, path, caption, replyTo string) {
+func (a *app) cmdSendFile(chat, path, caption, replyTo, id string) {
 	cli := a.client()
 	if cli == nil {
-		emitErr("not connected")
+		emitErrFor(id, "not connected")
 		return
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		emitErr("can't read %s: %v", path, err)
+		emitErrFor(id, "can't read %s: %v", path, err)
 		return
 	}
 	mime := http.DetectContentType(data)
@@ -639,7 +763,7 @@ func (a *app) cmdSendFile(chat, path, caption, replyTo string) {
 	defer cancel()
 	up, err := cli.Upload(ctx, data, kind)
 	if err != nil {
-		emitErr("upload failed: %v", err)
+		emitErrFor(id, "upload failed: %v", err)
 		return
 	}
 	ci := a.replyContext(chat, replyTo)
@@ -665,7 +789,7 @@ func (a *app) cmdSendFile(chat, path, caption, replyTo string) {
 			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &n, ContextInfo: ci,
 			FileName: &name, Title: &name}
 	}
-	a.send(chat, m)
+	a.send(chat, m, id)
 }
 
 // cmdRead marks a chat read up to a message.
@@ -789,19 +913,42 @@ func (a *app) cmdInfo(chat string) {
 	}()
 }
 
+// onDisk: where a file is kept, without its ending, and the whole path when
+// it is there.
+func (a *app) onDisk(file string) (base, path string) {
+	sum := sha1.Sum([]byte(file))
+	base = filepath.Join(a.dir, "files", hex.EncodeToString(sum[:8]))
+	for _, e := range []string{".jpg", ".png", ".webp", ".mp4", ".ogg", ".mp3", ".m4a", ".gif", ".pdf", ".bin"} {
+		if _, err := os.Stat(base + e); err == nil {
+			return base, base + e
+		}
+	}
+	return base, ""
+}
+
+// addPaths puts "path" beside each file id of a media object that is on disk.
+func (a *app) addPaths(md map[string]any) {
+	if f, _ := md["file"].(string); f != "" {
+		if _, p := a.onDisk(f); p != "" {
+			md["path"] = p
+		}
+	}
+	for _, k := range []string{"play", "anim"} {
+		if in, ok := md[k].(map[string]any); ok {
+			a.addPaths(in)
+		}
+	}
+}
+
 // cmdDownload puts a file on disk and says where: media, previews,
 // profile pictures.
 func (a *app) cmdDownload(file string) {
-	dir := filepath.Join(a.dir, "files")
-	os.MkdirAll(dir, 0o700)
-	sum := sha1.Sum([]byte(file))
-	base := filepath.Join(dir, hex.EncodeToString(sum[:8]))
-	for _, e := range []string{".jpg", ".png", ".webp", ".mp4", ".ogg", ".mp3", ".m4a", ".gif", ".pdf", ".bin"} {
-		if _, err := os.Stat(base + e); err == nil {
-			emit(map[string]any{"ev": "file", "file": file, "path": base + e})
-			return
-		}
+	base, path := a.onDisk(file)
+	if path != "" {
+		emit(map[string]any{"ev": "file", "file": file, "path": path})
+		return
 	}
+	os.MkdirAll(filepath.Dir(base), 0o700)
 	a.mu.Lock()
 	if a.fetching[file] {
 		a.mu.Unlock()

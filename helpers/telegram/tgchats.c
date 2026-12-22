@@ -21,6 +21,7 @@ typedef struct {
     int64_t id;
     char *title;
     int64_t order;     /* position in the main list; 0 = not in it */
+    bool listed;       /* the windows have it in their list */
     int unread;
     int64_t last_id;
     char *last_text;
@@ -654,7 +655,9 @@ static void add_photo(yyjson_mut_doc *d, yyjson_mut_val *o, const char *key, int
 }
 
 static void emit_chat(chat_t *c) {
-    if (!ready || !c->title || c->order == 0) return;
+    if (!ready || !c->title || (c->order == 0 && !c->listed)) return;
+    /* it left the list (left, deleted, archived): said once */
+    c->listed = c->order != 0;
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *o = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, o);
@@ -673,6 +676,7 @@ static void emit_chat(chat_t *c) {
     if (c->channel && !c->topic) yyjson_mut_obj_add_bool(d, o, "channel", true);
     yyjson_mut_obj_add_str(d, o, "title", c->title);
     yyjson_mut_obj_add_int(d, o, "order", c->order);
+    if (!c->listed) yyjson_mut_obj_add_bool(d, o, "gone", true);
     yyjson_mut_obj_add_int(d, o, "unread", c->unread);
     add_photo(d, o, "photo", c->photo);
     if (c->last_text) {
@@ -737,6 +741,8 @@ static void take_position(chat_t *c, yyjson_val *pos) {
 static void take_positions(chat_t *c, yyjson_val *arr) {
     size_t i, n;
     yyjson_val *p;
+    /* all of them: a list that isn't there has lost the chat (left, deleted) */
+    if (yyjson_is_arr(arr)) c->order = 0;
     yyjson_arr_foreach(arr, i, n, p) take_position(c, p);
 }
 
@@ -745,6 +751,14 @@ static bool still_format(yyjson_val *thumb) {
     const char *f = uc_str(yyjson_obj_get(thumb, "format"), "@type");
     return f && (!strcmp(f, "thumbnailFormatJpeg") || !strcmp(f, "thumbnailFormatPng") ||
                  !strcmp(f, "thumbnailFormatWebp") || !strcmp(f, "thumbnailFormatGif"));
+}
+
+/* "path" on m when the file is on disk */
+static void add_path(yyjson_mut_doc *d, yyjson_mut_val *m, yyjson_val *file) {
+    yyjson_val *local = yyjson_obj_get(file, "local");
+    const char *path = uc_str(local, "path");
+    if (yyjson_get_bool(yyjson_obj_get(local, "is_downloading_completed")) && path && *path)
+        yyjson_mut_obj_add_strcpy(d, m, "path", path);
 }
 
 /* {"kind","file","w","h","path"?} for a TDLib file object. */
@@ -757,10 +771,7 @@ static yyjson_mut_val *add_media(yyjson_mut_doc *d, yyjson_mut_val *o, const cha
     yyjson_mut_obj_add_strcpy(d, m, "file", id);
     yyjson_mut_obj_add_int(d, m, "w", w);
     yyjson_mut_obj_add_int(d, m, "h", h);
-    yyjson_val *local = yyjson_obj_get(file, "local");
-    const char *path = uc_str(local, "path");
-    if (yyjson_get_bool(yyjson_obj_get(local, "is_downloading_completed")) && path && *path)
-        yyjson_mut_obj_add_strcpy(d, m, "path", path);
+    add_path(d, m, file);
     yyjson_mut_obj_add_val(d, o, "media", m);
     return m;
 }
@@ -776,6 +787,7 @@ static void add_anim(yyjson_mut_doc *d, yyjson_mut_val *m, yyjson_val *file, con
     snprintf(id, sizeof id, "%" PRId64, int64_of(yyjson_obj_get(file, "id")));
     yyjson_mut_obj_add_strcpy(d, a, "file", id);
     yyjson_mut_obj_add_str(d, a, "format", format);
+    add_path(d, a, file);
     yyjson_mut_obj_add_val(d, m, "anim", a);
 }
 
@@ -789,6 +801,7 @@ static void add_play(yyjson_mut_doc *d, yyjson_mut_val *m, yyjson_val *file, int
     yyjson_mut_obj_add_strcpy(d, a, "file", id);
     yyjson_mut_obj_add_int(d, a, "duration", duration);
     yyjson_mut_obj_add_int(d, a, "size", int64_of(yyjson_obj_get(file, "size")));
+    add_path(d, a, file);
     yyjson_mut_obj_add_val(d, m, "play", a);
 }
 
@@ -1109,6 +1122,9 @@ static int32_t msg_topic(yyjson_val *msg) {
     return (int32_t)int64_of(yyjson_obj_get(t, "forum_topic_id"));
 }
 
+/* the `for` of the messages being emitted (TDLib's thread only) */
+static const char *answering;
+
 static void emit_message_as(yyjson_val *msg, const char *replaces, bool context) {
     char text[16384], id[32], chat[48];
     content_text(yyjson_obj_get(msg, "content"), text, sizeof text);
@@ -1125,6 +1141,7 @@ static void emit_message_as(yyjson_val *msg, const char *replaces, bool context)
     yyjson_mut_obj_add_strcpy(d, o, "chat", chat);
     yyjson_mut_obj_add_strcpy(d, o, "id", id);
     if (replaces) yyjson_mut_obj_add_strcpy(d, o, "replaces", replaces);
+    if (answering) yyjson_mut_obj_add_strcpy(d, o, "for", answering);
     yyjson_mut_obj_add_strcpy(d, o, "from", sender(msg));
     yyjson_mut_obj_add_bool(d, o, "mine", yyjson_get_bool(yyjson_obj_get(msg, "is_outgoing")));
     if (yyjson_get_bool(yyjson_obj_get(msg, "is_outgoing"))) {
@@ -1208,18 +1225,37 @@ static void emit_message(yyjson_val *msg, const char *replaces) {
     emit_message_as(msg, replaces, false);
 }
 
-static void request_history(int64_t chat, int32_t topic, int64_t from, int left) {
-    char req[320];
+/* Commands with an id carry it at the end of their @extra, after "\x1f". The
+ * hub's ids are short and plain; anything else counts as none, since it goes
+ * into the request as it is. */
+#define ID_SEP '\x1f'
+const char *tg_extra_id(const char *extra) {
+    const char *p = extra ? strrchr(extra, ID_SEP) : NULL;
+    return p && p[1] ? p + 1 : NULL;
+}
+
+/* the id as it goes into JSON: "\u001f<id>", or "" */
+static void id_json(char *out, size_t cap, const char *id) {
+    *out = 0;
+    if (!id || !*id || strlen(id) > 60) return;
+    for (const char *p = id; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || strchr(":._-", *p))) return;
+    snprintf(out, cap, "\\u001f%s", id);
+}
+
+static void request_history(int64_t chat, int32_t topic, int64_t from, int left, const char *id) {
+    char req[420], tail[80];
+    id_json(tail, sizeof tail, id);
     if (topic)
         snprintf(req, sizeof req,
                  "{\"@type\":\"getForumTopicHistory\",\"chat_id\":%" PRId64 ",\"forum_topic_id\":%d,\"from_message_id\":%" PRId64
-                 ",\"offset\":0,\"limit\":%d,\"@extra\":\"hist:%" PRId64 ":%d:%d\"}",
-                 chat, topic, from, left > 100 ? 100 : left, chat, left, topic);
+                 ",\"offset\":0,\"limit\":%d,\"@extra\":\"hist:%" PRId64 ":%d:%d%s\"}",
+                 chat, topic, from, left > 100 ? 100 : left, chat, left, topic, tail);
     else
         snprintf(req, sizeof req,
                  "{\"@type\":\"getChatHistory\",\"chat_id\":%" PRId64 ",\"from_message_id\":%" PRId64
-                 ",\"offset\":0,\"limit\":%d,\"only_local\":false,\"@extra\":\"hist:%" PRId64 ":%d:0\"}",
-                 chat, from, left > 100 ? 100 : left, chat, left);
+                 ",\"offset\":0,\"limit\":%d,\"only_local\":false,\"@extra\":\"hist:%" PRId64 ":%d:0%s\"}",
+                 chat, from, left > 100 ? 100 : left, chat, left, tail);
     td_send(tg_client, req);
 }
 
@@ -1231,21 +1267,168 @@ static void on_history(yyjson_val *o, const char *extra) {
     size_t i, n, got = yyjson_arr_size(msgs);
     yyjson_val *m;
     int64_t oldest = 0;
+    answering = tg_extra_id(extra);
     yyjson_arr_foreach(msgs, i, n, m) {
         if (yyjson_is_null(m)) continue;
         emit_message(m, NULL);
         oldest = int64_of(yyjson_obj_get(m, "id"));
     }
+    answering = NULL;
     left -= (int)got;
     /* TDLib often answers with only what it has locally; ask on until done */
     if (got > 0 && left > 0 && oldest) {
-        request_history(chat, topic, oldest, left);
+        request_history(chat, topic, oldest, left, tg_extra_id(extra));
         return;
     }
     char id[48];
     if (topic) snprintf(id, sizeof id, "%" PRId64 ":%d", chat, topic);
     else snprintf(id, sizeof id, "%" PRId64, chat);
-    uc_emit("history_done", "chat", id, NULL);
+    if (tg_extra_id(extra)) uc_emit("history_done", "chat", id, "for", tg_extra_id(extra), NULL);
+    else uc_emit("history_done", "chat", id, NULL);
+}
+
+/* ---- search ----
+ * @extra: "srch:<left>:<chat, 0 = all>:<topic>\n<query>\x1f<id>" */
+
+/* from: the next_from_message_id in a chat, or the next_offset over all */
+static void request_search(int64_t chat, int32_t topic, const char *query, const char *from, int left, const char *id) {
+    size_t n = strlen(query) + 160;
+    char *extra = malloc(n);
+    snprintf(extra, n, "srch:%d:%" PRId64 ":%d\n%s%c%s", left, chat, topic, query, ID_SEP, id ? id : "");
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, o);
+    yyjson_mut_obj_add_str(d, o, "@type", chat ? "searchChatMessages" : "searchMessages");
+    yyjson_mut_obj_add_str(d, o, "@extra", extra);
+    yyjson_mut_obj_add_str(d, o, "query", query);
+    yyjson_mut_obj_add_int(d, o, "limit", left > 100 ? 100 : left);
+    if (chat) {
+        yyjson_mut_obj_add_int(d, o, "chat_id", chat);
+        yyjson_mut_obj_add_int(d, o, "from_message_id", strtoll(from, NULL, 10));
+        yyjson_mut_obj_add_int(d, o, "offset", 0);
+        if (topic) {
+            yyjson_mut_val *t = yyjson_mut_obj(d);
+            yyjson_mut_obj_add_str(d, t, "@type", "messageTopicForum");
+            yyjson_mut_obj_add_int(d, t, "forum_topic_id", topic);
+            yyjson_mut_obj_add_val(d, o, "topic_id", t);
+        }
+    } else {
+        yyjson_mut_obj_add_str(d, o, "offset", from);
+    }
+    char *s = yyjson_mut_write(d, 0, NULL);
+    if (s) td_send(tg_client, s);
+    else uc_error_for(id, "search: the text is not valid UTF-8");
+    free(s);
+    yyjson_mut_doc_free(d);
+    free(extra);
+}
+
+/* foundChatMessages or foundMessages */
+static void on_found(yyjson_val *o, const char *extra) {
+    int64_t chat = 0;
+    int left = 0, topic = 0;
+    const char *q = strchr(extra, '\n'), *end = strrchr(extra, ID_SEP), *id = tg_extra_id(extra);
+    if (sscanf(extra, "srch:%d:%" SCNd64 ":%d", &left, &chat, &topic) < 3 || !q || !end || end < q) return;
+    size_t i, n;
+    yyjson_val *m, *msgs = yyjson_obj_get(o, "messages");
+    answering = id;
+    yyjson_arr_foreach(msgs, i, n, m) {
+        if (yyjson_is_null(m) || left <= 0) continue;
+        emit_message(m, NULL);
+        left--;
+    }
+    answering = NULL;
+    char from[32];
+    const char *next = uc_str(o, "next_offset");
+    if (chat) {
+        int64_t nx = int64_of(yyjson_obj_get(o, "next_from_message_id"));
+        snprintf(from, sizeof from, "%" PRId64, nx);
+        next = nx ? from : NULL;
+    }
+    if (left > 0 && next && *next) {
+        char *query = strndup(q + 1, (size_t)(end - q - 1));
+        request_search(chat, topic, query, next, left, id);
+        free(query);
+        return;
+    }
+    uc_emit("search_done", id ? "for" : NULL, id, NULL);
+}
+
+void tg_cmd_search(const char *uichat, const char *query, int limit, const char *id) {
+    const char *t = uichat ? strchr(uichat, ':') : NULL;
+    int64_t chat = uichat ? strtoll(uichat, NULL, 10) : 0;
+    if (uichat && !chat) {
+        uc_error_for(id, "search: no chat %s", uichat);
+        return;
+    }
+    request_search(chat, t ? (int32_t)strtol(t + 1, NULL, 10) : 0, query, chat ? "0" : "", limit > 0 ? limit : 50, id);
+}
+
+/* ---- sends with an id: the temporary message each became, until the
+ * server has it (under tg_lock, as tg_update) ---- */
+static struct { int64_t chat, tmp; char id[64]; } on_way[32];
+static unsigned on_way_next;
+
+static void sending(yyjson_val *msg, const char *id) {
+    unsigned k = on_way_next++ % 32;
+    on_way[k].chat = int64_of(yyjson_obj_get(msg, "chat_id"));
+    on_way[k].tmp = int64_of(yyjson_obj_get(msg, "id"));
+    snprintf(on_way[k].id, sizeof on_way[k].id, "%s", id);
+}
+
+/* whose send this was ("" = no one asked), forgotten with that */
+static void sending_over(yyjson_val *o, char id[64]) {
+    int64_t chat = int64_of(yyjson_obj_get(yyjson_obj_get(o, "message"), "chat_id")), tmp = int64_of(yyjson_obj_get(o, "old_message_id"));
+    *id = 0;
+    for (int k = 0; k < 32; k++)
+        if (*on_way[k].id && on_way[k].tmp == tmp && on_way[k].chat == chat) {
+            snprintf(id, 64, "%s", on_way[k].id);
+            *on_way[k].id = 0;
+        }
+}
+
+/* ---- any TDLib request ---- @extra: "td\x1f<id>" */
+void tg_cmd_td(yyjson_val *request, const char *id) {
+    char extra[80];
+    if (!id || !*id || !uc_str(request, "@type")) {
+        uc_error_for(id, "td needs an id and a request with @type");
+        return;
+    }
+    snprintf(extra, sizeof extra, "td%c%.60s", ID_SEP, id);
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_val_mut_copy(d, request);
+    yyjson_mut_doc_set_root(d, o);
+    yyjson_mut_obj_remove_key(o, "@extra");
+    yyjson_mut_obj_add_strcpy(d, o, "@extra", extra);
+    char *s = yyjson_mut_write(d, 0, NULL);
+    if (s) td_send(tg_client, s);
+    else uc_error_for(id, "the request is not valid UTF-8");
+    free(s);
+    yyjson_mut_doc_free(d);
+}
+
+bool tg_td_answer(const char *type, yyjson_val *obj, const char *extra) {
+    const char *id = tg_extra_id(extra);
+    if (!id || strncmp(extra, "td\x1f", 3)) return false;
+    if (!strcmp(type, "error")) {
+        uc_error_for(id, "%s", uc_str(obj, "message") ? uc_str(obj, "message") : "Telegram error");
+        return true;
+    }
+    const char *state = uc_str(yyjson_obj_get(obj, "sending_state"), "@type");
+    if (!strcmp(type, "message") && state && !strcmp(state, "messageSendingStatePending")) {
+        tg_lock();
+        sending(obj, id); /* `sent`, or an error, follows */
+        tg_unlock();
+        return true;
+    }
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, o);
+    yyjson_mut_obj_add_str(d, o, "ev", "td");
+    yyjson_mut_obj_add_strcpy(d, o, "for", id);
+    yyjson_mut_obj_add_val(d, o, "result", yyjson_val_mut_copy(d, obj));
+    uc_emit_doc(d);
+    return true;
 }
 
 void tg_ready(void) {
@@ -1459,10 +1642,29 @@ bool tg_update(const char *t, yyjson_val *o, const char *extra) {
             topic_order(tc, false);
             emit_chat(tc);
         }
+    } else if (!strcmp(t, "updateNewCallbackQuery") || !strcmp(t, "updateNewInlineQuery") || !strcmp(t, "updateNewChatJoinRequest") ||
+               !strcmp(t, "updateChatMember")) {
+        /* what only a bot is told: a button pressed, an inline query, a
+         * request to join, a member changed */
+        yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *e = yyjson_mut_obj(d);
+        yyjson_mut_doc_set_root(d, e);
+        yyjson_mut_obj_add_str(d, e, "ev", "bot_update");
+        yyjson_mut_obj_add_val(d, e, "update", yyjson_val_mut_copy(d, o));
+        uc_emit_doc(d);
     } else if (!strcmp(t, "updateMessageSendSucceeded")) {
         char old[32];
         snprintf(old, sizeof old, "%" PRId64, int64_of(yyjson_obj_get(o, "old_message_id")));
-        emit_message(yyjson_obj_get(o, "message"), old);
+        /* (one for later is not in the chat yet: it comes as a new message) */
+        bool later = yyjson_is_obj(yyjson_obj_get(yyjson_obj_get(o, "message"), "scheduling_state"));
+        if (!later) emit_message(yyjson_obj_get(o, "message"), old);
+        char id[64], chat[32], msg[32];
+        sending_over(o, id);
+        if (*id) {
+            snprintf(chat, sizeof chat, "%" PRId64, int64_of(yyjson_obj_get(yyjson_obj_get(o, "message"), "chat_id")));
+            snprintf(msg, sizeof msg, "%" PRId64, int64_of(yyjson_obj_get(yyjson_obj_get(o, "message"), "id")));
+            uc_emit("sent", "for", id, "chat", chat, "message", msg, later ? "scheduled" : NULL, "1", NULL);
+        }
     } else if (!strcmp(t, "updateMessageContent") || !strcmp(t, "updateMessageEdited")) {
         /* edited here or elsewhere: the whole message again (it replaces the old one) */
         char req[200];
@@ -1543,7 +1745,9 @@ bool tg_update(const char *t, yyjson_val *o, const char *extra) {
         }
     } else if (!strcmp(t, "updateMessageSendFailed")) {
         const char *e = uc_str(yyjson_obj_get(o, "error"), "message");
-        uc_error("message not sent: %s", e ? e : "unknown error");
+        char id[64];
+        sending_over(o, id);
+        uc_error_for(id, "message not sent: %s", e ? e : "unknown error");
         /* shown as failed (⚠) in place of the one on its way */
         char old[32];
         snprintf(old, sizeof old, "%" PRId64, int64_of(yyjson_obj_get(o, "old_message_id")));
@@ -1721,15 +1925,19 @@ bool tg_update(const char *t, yyjson_val *o, const char *extra) {
         emit_message_as(o, NULL, false);
     } else if (!strcmp(t, "messages") && extra && !strncmp(extra, "hist:", 5)) {
         on_history(o, extra);
+    } else if ((!strcmp(t, "foundChatMessages") || !strcmp(t, "foundMessages")) && extra && !strncmp(extra, "srch:", 5)) {
+        on_found(o, extra);
+    } else if (!strcmp(t, "message") && extra && !strncmp(extra, "send", 4) && tg_extra_id(extra)) {
+        sending(o, tg_extra_id(extra));
     } else {
         return false;
     }
     return true;
 }
 
-void tg_cmd_history(int64_t chat, int32_t topic, int64_t before, int limit) {
+void tg_cmd_history(int64_t chat, int32_t topic, int64_t before, int limit, const char *id) {
     if (limit <= 0) limit = 50;
-    request_history(chat, topic, before, limit);
+    request_history(chat, topic, before, limit, id);
 }
 
 /* A forum's topics: chat events under it, then topics_done. */
@@ -1753,11 +1961,14 @@ static yyjson_mut_val *formatted(yyjson_mut_doc *d, const char *text) {
 }
 
 /* sendMessage with `content`, as a reply to `reply_to` when not 0. */
-static void send_content(yyjson_mut_doc *d, yyjson_mut_val *content, int64_t chat, int32_t topic, int64_t reply_to) {
+static void send_content(yyjson_mut_doc *d, yyjson_mut_val *content, int64_t chat, int32_t topic, int64_t reply_to, const char *id) {
+    char extra[80];
+    if (id && *id) snprintf(extra, sizeof extra, "send%c%.60s", ID_SEP, id);
+    else snprintf(extra, sizeof extra, "send");
     yyjson_mut_val *o = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, o);
     yyjson_mut_obj_add_str(d, o, "@type", "sendMessage");
-    yyjson_mut_obj_add_str(d, o, "@extra", "send");
+    yyjson_mut_obj_add_strcpy(d, o, "@extra", extra);
     yyjson_mut_obj_add_int(d, o, "chat_id", chat);
     if (topic) {
         yyjson_mut_val *t = yyjson_mut_obj(d);
@@ -1819,7 +2030,7 @@ static void add_mentions(yyjson_mut_doc *d, yyjson_mut_val *ft, const char *text
     yyjson_mut_obj_add_val(d, ft, "entities", ents);
 }
 
-void tg_cmd_send(int64_t chat, int32_t topic, const char *text, int64_t reply_to, yyjson_val *mentions) {
+void tg_cmd_send(int64_t chat, int32_t topic, const char *text, int64_t reply_to, yyjson_val *mentions, const char *id) {
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *content = yyjson_mut_obj(d);
     yyjson_mut_obj_add_str(d, content, "@type", "inputMessageText");
@@ -1828,7 +2039,7 @@ void tg_cmd_send(int64_t chat, int32_t topic, const char *text, int64_t reply_to
     add_mentions(d, ft, text, mentions);
     tg_unlock();
     yyjson_mut_obj_add_val(d, content, "text", ft);
-    send_content(d, content, chat, topic, reply_to);
+    send_content(d, content, chat, topic, reply_to, id);
 }
 
 /* ---- @: people in a chat, inline bots ---- */
@@ -2116,7 +2327,7 @@ static bool ends_with(const char *s, const char *const *exts) {
  * videos, anything else as a document. TDLib 1.8.66 wraps the file: the
  * content's `photo` is an inputPhoto whose `photo` is the InputFile (the
  * same for animation, video, document). */
-void tg_cmd_send_file(int64_t chat, int32_t topic, const char *path, const char *caption, int64_t reply_to) {
+void tg_cmd_send_file(int64_t chat, int32_t topic, const char *path, const char *caption, int64_t reply_to, const char *id) {
     static const char *const photo[] = {"jpg", "jpeg", "png", "webp", NULL};
     static const char *const anim[] = {"gif", NULL};
     static const char *const video[] = {"mp4", "mkv", "webm", "mov", NULL};
@@ -2140,7 +2351,7 @@ void tg_cmd_send_file(int64_t chat, int32_t topic, const char *path, const char 
         yyjson_mut_doc_free(d);
         return;
     }
-    send_content(d, content, chat, topic, reply_to);
+    send_content(d, content, chat, topic, reply_to, id);
 }
 
 /* The picker's lists: recent and favourite stickers, saved GIFs and the
@@ -2174,7 +2385,7 @@ void tg_cmd_send_known(int64_t chat, int32_t topic, bool gif, int64_t file, int6
     yyjson_mut_obj_add_str(d, content, "@type", gif ? "inputMessageAnimation" : "inputMessageSticker");
     yyjson_mut_obj_add_val(d, content, gif ? "animation" : "sticker", w2);
     if (!gif && emoji) yyjson_mut_obj_add_strcpy(d, content, "emoji", emoji);
-    send_content(d, content, chat, topic, reply_to);
+    send_content(d, content, chat, topic, reply_to, NULL);
 }
 
 /* Put an emoji reaction on a message, or take yours back. */

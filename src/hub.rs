@@ -7,7 +7,12 @@
 //! - `{"op":"start","account","net","dir","start":{…}}`: run the account's
 //!   helper (sending it `start`), or if it runs already, send this window what
 //!   it needs to catch up: the login state, the chat list, downloaded files.
-//! - `{"op":"send","account","cmd":{…}}`: a command for the helper.
+//!   The end of that is `{"ev":"caught_up","up":<seconds the helper runs>}`.
+//! - `{"op":"send","account","cmd":{…}}`: a command for the helper. With an
+//!   `"id"` in it, the events that answer it (they carry it as `"for"`) go to
+//!   this window alone.
+//! - `{"op":"linger","seconds"}`: stay that long after this window (a script,
+//!   that may be back soon) before leaving.
 //! - `{"op":"stop","account"}`: stop the helper (log out, account removed, relogin).
 //!
 //! Hub → window: `{"account","ev":{…}}` for every helper event, and
@@ -113,6 +118,11 @@ impl Hub {
 
     pub fn start(&self, account: &str, net: Net, dir: &std::path::Path, start: Value) {
         self.write(json!({ "op": "start", "account": account, "net": crate::accounts::net_key(net), "dir": dir, "start": start }));
+    }
+
+    /// Ask the hub to stay up for a while after this window left.
+    pub fn linger(&self, seconds: u64) {
+        self.write(json!({ "op": "linger", "seconds": seconds }));
     }
 
     pub fn stop(&self, account: &str) {
@@ -267,6 +277,23 @@ impl Window {
         }
         let _ = self.lines.send(line.clone());
     }
+}
+
+/// A command's `id` goes to the helper with the window's number before it, so
+/// that ids of two windows never mix.
+fn tag_command(cmd: &mut Value, window: usize) {
+    if let Some(id) = cmd["id"].as_str() {
+        cmd["id"] = json!(format!("{window}:{id}"));
+    }
+}
+
+/// An event that answers one window's command: that window, and `for` as the
+/// window gave it.
+fn answers(ev: &mut Value) -> Option<usize> {
+    let (window, id) = ev["for"].as_str()?.split_once(':')?;
+    let (window, id) = (window.parse().ok()?, id.to_string());
+    ev["for"] = json!(id);
+    Some(window)
 }
 
 fn line_of(v: &Value) -> Arc<Vec<u8>> {
@@ -471,6 +498,7 @@ pub fn serve() -> std::io::Result<()> {
     let mut alone_since = Some(Instant::now());
     let mut runs = 0u64;
     let mut retired = false;
+    let mut linger = LINGER;
     let spawn = |account: &str, run: u64, net: Net, dir: &std::path::Path, start: &Value| {
         let mut h = Helper::spawn(net, &format!("{account}{RUN_SEP}{run}"), dir, htx.clone())?;
         h.send(start.clone());
@@ -478,7 +506,7 @@ pub fn serve() -> std::io::Result<()> {
     };
     loop {
         let now = Instant::now();
-        if alone_since.is_some_and(|t| now > t + LINGER) {
+        if alone_since.is_some_and(|t| now > t + linger) {
             break;
         }
         for (account, r) in running.iter_mut().filter(|(_, r)| r.again.is_some_and(|t| t <= now)) {
@@ -494,7 +522,7 @@ pub fn serve() -> std::io::Result<()> {
             }
         }
         // sleep until something comes, or something is due
-        let due = running.values().filter_map(|r| r.again).chain(alone_since.map(|t| t + LINGER + Duration::from_millis(1))).min();
+        let due = running.values().filter_map(|r| r.again).chain(alone_since.map(|t| t + linger + Duration::from_millis(1))).min();
         let msg = match due {
             Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
                 Ok(m) => m,
@@ -515,6 +543,7 @@ pub fn serve() -> std::io::Result<()> {
                 if let Some(w) = Window::new(s) {
                     windows.insert(n, w);
                     alone_since = None;
+                    linger = LINGER;
                 }
             }
             Msg::Left(n) => {
@@ -532,6 +561,8 @@ pub fn serve() -> std::io::Result<()> {
                                 for ev in r.cache.replay() {
                                     w.send(&line_of(&json!({ "account": account, "ev": ev })));
                                 }
+                                let up = if r.helper.is_some() { r.since.elapsed().as_secs() } else { 0 };
+                                w.send(&line_of(&json!({ "account": account, "ev": { "ev": "caught_up", "up": up } })));
                             }
                             continue;
                         }
@@ -554,9 +585,12 @@ pub fn serve() -> std::io::Result<()> {
                     }
                     Some("send") => {
                         if let Some(h) = running.get_mut(&account).and_then(|r| r.helper.as_mut()) {
-                            h.send(v["cmd"].clone());
+                            let mut cmd = v["cmd"].clone();
+                            tag_command(&mut cmd, n);
+                            h.send(cmd);
                         }
                     }
+                    Some("linger") => linger = Duration::from_secs(v["seconds"].as_u64().unwrap_or(0).clamp(LINGER.as_secs(), 600)),
                     Some("stop") => {
                         // dropping the helper closes it
                         running.remove(&account);
@@ -564,10 +598,16 @@ pub fn serve() -> std::io::Result<()> {
                     _ => {}
                 }
             }
-            Msg::Helper(ev) => {
+            Msg::Helper(mut ev) => {
                 let (account, run) = ev.account.split_once(RUN_SEP).unwrap_or((&ev.account, ""));
                 let account = account.to_string();
                 let Some(r) = running.get_mut(&account).filter(|r| r.run.to_string() == run) else { continue };
+                if let Some(n) = ev.body.as_mut().and_then(answers) {
+                    if let Some(w) = windows.get(&n) {
+                        w.send(&line_of(&json!({ "account": account, "ev": ev.body })));
+                    }
+                    continue;
+                }
                 let line = match &ev.body {
                     Some(body) => {
                         r.cache.keep(body);
@@ -620,6 +660,20 @@ mod tests {
         assert_eq!(r[1]["unread"], 2);
         assert_eq!(r[1]["last"]["text"], "new");
         assert!(r[1]["last"].get("chat").is_none());
+    }
+
+    #[test]
+    fn answers_find_their_window() {
+        let mut cmd = json!({"cmd":"history","chat":"5","id":"h:1"});
+        tag_command(&mut cmd, 12);
+        let mut ev = json!({"ev":"history_done","for":cmd["id"]});
+        assert_eq!(answers(&mut ev), Some(12));
+        assert_eq!(ev["for"], "h:1");
+        // a window's own commands have no id, and other events no asker
+        let mut plain = json!({"cmd":"history","chat":"5"});
+        tag_command(&mut plain, 12);
+        assert_eq!(plain, json!({"cmd":"history","chat":"5"}));
+        assert_eq!(answers(&mut json!({"ev":"message","for":"x"})), None);
     }
 
     /// Online state is sent once at the start, then only changes: a window

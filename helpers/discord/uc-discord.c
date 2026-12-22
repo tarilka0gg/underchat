@@ -506,7 +506,7 @@ int main(int argc, char **argv) {
         } else if (dc_cmd(cmd, c)) {
             /* a chat command */
         } else {
-            uc_error("unknown command %s", cmd);
+            uc_error_for(uc_str(c, "id"), "unknown command %s", cmd);
         }
         yyjson_doc_free(doc);
     }

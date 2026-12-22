@@ -111,6 +111,7 @@ static void on_auth_state(yyjson_val *st) {
         yyjson_mut_val *m = yyjson_mut_arr(d);
         yyjson_mut_arr_add_str(d, m, "qr");
         yyjson_mut_arr_add_str(d, m, "phone");
+        yyjson_mut_arr_add_str(d, m, "bot");
         yyjson_mut_obj_add_val(d, o, "methods", m);
         uc_emit_doc(d);
     } else if (!strcmp(t, "authorizationStateWaitOtherDeviceConfirmation")) {
@@ -174,6 +175,8 @@ static void *td_loop(void *arg) {
             yyjson_val *st = yyjson_obj_get(o, "authorization_state");
             if (!strcmp(uc_str(st, "@type"), "authorizationStateLoggingOut")) logging_out = true;
             on_auth_state(st);
+        } else if (tg_td_answer(t, o, extra)) {
+            /* a script's own request */
         } else if (!strcmp(t, "error") && uc_str(o, "message") && strstr(uc_str(o, "message"), "Can't lock file")) {
             /* the session is open in another program: waiting won't help */
             uc_error("this Telegram account is open in another chat window; close that one first");
@@ -185,13 +188,14 @@ static void *td_loop(void *arg) {
         } else if (!strcmp(t, "error") && extra && strcmp(extra, "quiet") && strncmp(extra, "full:", 5) && strcmp(extra, "ctx") && strncmp(extra, "info:", 5) && strncmp(extra, "stk:", 4) && strcmp(extra, "refetch") && strcmp(extra, "emoji")) {
             const char *msg = uc_str(o, "message");
             if (msg && !strcmp(msg, "PHONE_CODE_INVALID")) uc_error("wrong code, try again");
+            else if (msg && !strcmp(msg, "ACCESS_TOKEN_INVALID")) uc_error("that bot token is not valid (get it from @BotFather)");
             else if (msg && !strcmp(msg, "PASSWORD_HASH_INVALID")) uc_error("wrong password, try again");
             else if (msg && !strcmp(msg, "PHONE_NUMBER_INVALID")) uc_error("that phone number is not valid");
             else if (msg && strstr(msg, "API_ID")) uc_error("Telegram rejected the app id/hash (%s)", msg);
             else if (msg && !strcmp(extra, "call") && strstr(msg, "PRIVACY")) uc_error("call: this person doesn't take calls from you");
             else if (msg && !strcmp(extra, "call") && strstr(msg, "VERSION_OUTDATED")) uc_error("call: their Telegram app is too old for calls");
             else if (msg && !strcmp(extra, "call")) uc_error("call: %s", msg);
-            else uc_error("%s", msg ? msg : "Telegram error");
+            else uc_error_for(tg_extra_id(extra), "%s", msg ? msg : "Telegram error");
         } else if (!strcmp(t, "user") && extra && !strcmp(extra, "me")) {
             static bool chats_started;
             on_me(o);
@@ -282,8 +286,10 @@ int main(int argc, char **argv) {
                 yyjson_mut_doc_free(d);
             } else if (m && !strcmp(m, "phone") && uc_str(c, "phone")) {
                 td_req("setAuthenticationPhoneNumber", "auth", "phone_number", uc_str(c, "phone"), NULL);
+            } else if (m && !strcmp(m, "bot") && uc_str(c, "token")) {
+                td_req("checkAuthenticationBotToken", "auth", "token", uc_str(c, "token"), NULL);
             } else {
-                uc_error("login needs method qr, or phone with a number");
+                uc_error("login needs method qr, phone with a number, or bot with its token");
             }
         } else if (!strcmp(cmd, "code") && uc_str(c, "value")) {
             td_req("checkAuthenticationCode", "auth", "code", uc_str(c, "value"), NULL);
@@ -292,16 +298,21 @@ int main(int argc, char **argv) {
         } else if (!strcmp(cmd, "history") && uc_str(c, "chat")) {
             const char *before = uc_str(c, "before");
             int limit = (int)yyjson_get_int(yyjson_obj_get(c, "limit"));
-            tg_cmd_history(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), before ? strtoll(before, NULL, 10) : 0, limit);
+            tg_cmd_history(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), before ? strtoll(before, NULL, 10) : 0, limit, uc_str(c, "id"));
+        } else if (!strcmp(cmd, "td")) {
+            tg_cmd_td(yyjson_obj_get(c, "request"), uc_str(c, "id"));
+        } else if (!strcmp(cmd, "search") && uc_str(c, "query")) {
+            tg_cmd_search(uc_str(c, "chat"), uc_str(c, "query"), (int)yyjson_get_int(yyjson_obj_get(c, "limit")), uc_str(c, "id"));
         } else if (!strcmp(cmd, "topics") && uc_str(c, "chat")) {
             tg_cmd_topics(strtoll(uc_str(c, "chat"), NULL, 10));
         } else if (!strcmp(cmd, "send") && uc_str(c, "chat") && uc_str(c, "text")) {
             const char *r = uc_str(c, "reply_to");
             tg_cmd_send(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), uc_str(c, "text"), r ? strtoll(r, NULL, 10) : 0,
-                        yyjson_obj_get(c, "mentions"));
+                        yyjson_obj_get(c, "mentions"), uc_str(c, "id"));
         } else if (!strcmp(cmd, "send_file") && uc_str(c, "chat") && uc_str(c, "path")) {
             const char *r = uc_str(c, "reply_to");
-            tg_cmd_send_file(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), uc_str(c, "path"), uc_str(c, "caption"), r ? strtoll(r, NULL, 10) : 0);
+            tg_cmd_send_file(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), uc_str(c, "path"), uc_str(c, "caption"), r ? strtoll(r, NULL, 10) : 0,
+                             uc_str(c, "id"));
         } else if (!strcmp(cmd, "edit") && uc_str(c, "chat") && uc_str(c, "message") && uc_str(c, "text")) {
             tg_cmd_edit(strtoll(uc_str(c, "chat"), NULL, 10), strtoll(uc_str(c, "message"), NULL, 10), uc_str(c, "text"),
                         yyjson_get_bool(yyjson_obj_get(c, "caption")));
@@ -372,7 +383,7 @@ int main(int argc, char **argv) {
             yyjson_doc_free(doc);
             break;
         } else {
-            uc_error("unknown command %s", cmd);
+            uc_error_for(uc_str(c, "id"), "unknown command %s", cmd);
         }
     next:
         yyjson_doc_free(doc);

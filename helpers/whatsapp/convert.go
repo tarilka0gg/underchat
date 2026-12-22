@@ -2,9 +2,11 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // The message's own content when it comes wrapped (view once, ephemeral,
@@ -24,11 +26,84 @@ func unwrap(m *waE2E.Message) *waE2E.Message {
 			m = m.GetDocumentWithCaptionMessage().GetMessage()
 		case m.GetEditedMessage().GetMessage() != nil:
 			m = m.GetEditedMessage().GetMessage()
+		case m.GetAssociatedChildMessage().GetMessage() != nil:
+			m = m.GetAssociatedChildMessage().GetMessage()
+		case m.GetPollCreationMessageV4().GetMessage() != nil:
+			m = m.GetPollCreationMessageV4().GetMessage()
 		default:
 			return m
 		}
 	}
 	return m
+}
+
+// copyOf: the message this one is only another version of ("" = none): the
+// HD version of a photo or video, or a photo's moving one, sent after it.
+func copyOf(m *waE2E.Message) string {
+	child := m.GetAssociatedChildMessage()
+	if child == nil {
+		return ""
+	}
+	as := m.GetMessageContextInfo().GetMessageAssociation()
+	if as == nil {
+		as = child.GetMessage().GetMessageContextInfo().GetMessageAssociation()
+	}
+	t := as.GetAssociationType()
+	if t != waE2E.MessageAssociation_MOTION_PHOTO && !strings.HasSuffix(t.String(), "_DUAL_UPLOAD") {
+		return ""
+	}
+	return as.GetParentMessageKey().GetID()
+}
+
+// viewOnce: made to be seen once.
+func viewOnce(m *waE2E.Message) bool {
+	if m.GetEphemeralMessage().GetMessage() != nil {
+		m = m.GetEphemeralMessage().GetMessage()
+	}
+	in := unwrap(m)
+	return m.GetViewOnceMessage() != nil || m.GetViewOnceMessageV2() != nil || m.GetViewOnceMessageV2Extension() != nil ||
+		in.GetImageMessage().GetViewOnce() || in.GetVideoMessage().GetViewOnce() || in.GetAudioMessage().GetViewOnce()
+}
+
+// pollOf: the poll a message asks, or nil.
+func pollOf(m *waE2E.Message) *waE2E.PollCreationMessage {
+	m = unwrap(m)
+	for _, p := range []*waE2E.PollCreationMessage{m.GetPollCreationMessage(), m.GetPollCreationMessageV2(),
+		m.GetPollCreationMessageV3(), m.GetPollCreationMessageV5(), m.GetPollCreationMessageV6()} {
+		if p != nil {
+			return p
+		}
+	}
+	return nil
+}
+
+// kindNames: what a message is made of (names only, nothing of what it
+// says), for the log.
+func kindNames(m *waE2E.Message) string {
+	var out []string
+	unwrap(m).ProtoReflect().Range(func(f protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		out = append(out, string(f.Name()))
+		return true
+	})
+	if len(out) == 0 {
+		return "nothing"
+	}
+	return strings.Join(out, ", ")
+}
+
+func count(n uint32, one string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %ss", n, one)
+}
+
+// The words of a business message: a title and the text.
+func titled(title, body string) string {
+	if s := strings.TrimSpace(title + "\n" + body); s != "" {
+		return s
+	}
+	return unknownText
 }
 
 // forwardOf: whether the message was forwarded, and from which WhatsApp
@@ -41,6 +116,7 @@ func forwardOf(m *waE2E.Message) (bool, string, string) {
 		m.GetVideoMessage().GetContextInfo(), m.GetAudioMessage().GetContextInfo(),
 		m.GetStickerMessage().GetContextInfo(), m.GetDocumentMessage().GetContextInfo(),
 		m.GetLocationMessage().GetContextInfo(), m.GetContactMessage().GetContextInfo(),
+		m.GetAlbumMessage().GetContextInfo(),
 	} {
 		if c.GetIsForwarded() {
 			n := c.GetForwardedNewsletterMessageInfo()
@@ -58,6 +134,7 @@ func replyOf(m *waE2E.Message) *waE2E.ContextInfo {
 		m.GetVideoMessage().GetContextInfo(), m.GetAudioMessage().GetContextInfo(),
 		m.GetStickerMessage().GetContextInfo(), m.GetDocumentMessage().GetContextInfo(),
 		m.GetLocationMessage().GetContextInfo(), m.GetContactMessage().GetContextInfo(),
+		m.GetAlbumMessage().GetContextInfo(),
 	} {
 		if c.GetStanzaID() != "" {
 			return c
@@ -80,6 +157,14 @@ const unknownText = "[a message this app can't show yet]"
 
 // The text shown: the message, or the caption, or a label for the rest.
 func text(m *waE2E.Message) string {
+	if viewOnce(m) {
+		what := map[string]string{"photo": "photo", "video": "video", "gif": "video", "voice": "voice message", "audio": "voice message"}[kindOf(m)]
+		if what == "" {
+			return "[view once message: only on your phone]"
+		}
+		m = unwrap(m)
+		return strings.TrimSpace("[view once " + what + "] " + m.GetImageMessage().GetCaption() + m.GetVideoMessage().GetCaption())
+	}
 	m = unwrap(m)
 	switch {
 	case m.GetConversation() != "":
@@ -112,14 +197,48 @@ func text(m *waE2E.Message) string {
 		return "👤 " + m.GetContactMessage().GetDisplayName()
 	case m.GetContactsArrayMessage() != nil:
 		return "👤 " + m.GetContactsArrayMessage().GetDisplayName()
-	case m.GetPollCreationMessage() != nil:
-		return "📊 " + m.GetPollCreationMessage().GetName()
-	case m.GetPollCreationMessageV3() != nil:
-		return "📊 " + m.GetPollCreationMessageV3().GetName()
+	case pollOf(m) != nil:
+		return "📊 " + pollOf(m).GetName()
 	case m.GetPollUpdateMessage() != nil:
 		return "📊 voted"
 	case m.GetCall() != nil:
 		return "📞 call"
+	case m.GetAlbumMessage() != nil:
+		// its photos and videos follow as messages of their own
+		var in []string
+		if n := m.GetAlbumMessage().GetExpectedImageCount(); n > 0 {
+			in = append(in, count(n, "photo"))
+		}
+		if n := m.GetAlbumMessage().GetExpectedVideoCount(); n > 0 {
+			in = append(in, count(n, "video"))
+		}
+		return strings.TrimSuffix("🖼 album: "+strings.Join(in, ", "), ": ")
+	case m.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT:
+		// (one that could be read changed its message instead)
+		return "[changed a message: the new text is only on your phone]"
+	case m.GetPlaceholderMessage() != nil:
+		return "[this message is only on your phone]"
+	case m.GetEventMessage() != nil:
+		return "📅 " + m.GetEventMessage().GetName()
+	case m.GetGroupInviteMessage() != nil:
+		return "👥 invitation to " + m.GetGroupInviteMessage().GetGroupName()
+	case m.GetPinInChatMessage() != nil:
+		return "📌 pinned a message"
+	case m.GetInteractiveMessage() != nil:
+		return titled(m.GetInteractiveMessage().GetHeader().GetTitle(), m.GetInteractiveMessage().GetBody().GetText())
+	case m.GetButtonsMessage() != nil:
+		return titled(m.GetButtonsMessage().GetText(), m.GetButtonsMessage().GetContentText())
+	case m.GetListMessage() != nil:
+		return titled(m.GetListMessage().GetTitle(), m.GetListMessage().GetDescription())
+	case m.GetTemplateMessage() != nil:
+		t := m.GetTemplateMessage().GetHydratedTemplate()
+		return titled(t.GetHydratedTitleText(), t.GetHydratedContentText())
+	case m.GetButtonsResponseMessage() != nil:
+		return titled("", m.GetButtonsResponseMessage().GetSelectedDisplayText())
+	case m.GetListResponseMessage() != nil:
+		return titled("", m.GetListResponseMessage().GetTitle())
+	case m.GetTemplateButtonReplyMessage() != nil:
+		return titled("", m.GetTemplateButtonReplyMessage().GetSelectedDisplayText())
 	}
 	return unknownText
 }
@@ -155,6 +274,10 @@ func mediaID(prefix, chat, id string) string { return prefix + ":" + chat + "|" 
 // The `media` object of a message, or nil.
 func mediaOf(r msgRow) map[string]any {
 	m := unwrap(r.msg)
+	// seen already, or for the phone only: nothing to fetch
+	if viewOnce(r.msg) && len(m.GetImageMessage().GetMediaKey())+len(m.GetVideoMessage().GetMediaKey())+len(m.GetAudioMessage().GetMediaKey()) == 0 {
+		return nil
+	}
 	full, thumb := mediaID("m", r.chat, r.id), mediaID("t", r.chat, r.id)
 	switch kindOf(r.msg) {
 	case "photo":

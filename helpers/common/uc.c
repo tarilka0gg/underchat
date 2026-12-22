@@ -40,15 +40,27 @@ void uc_emit(const char *ev, ...) {
     uc_emit_doc(d);
 }
 
-void uc_error(const char *fmt, ...) {
+static void error_out(const char *id, const char *fmt, va_list ap) {
     char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
     uc_trim_cut(buf);
     fprintf(stderr, "error: %s\n", buf);
-    uc_emit("error", "text", buf, NULL);
+    if (id && *id) uc_emit("error", "text", buf, "for", id, NULL);
+    else uc_emit("error", "text", buf, NULL);
+}
+
+void uc_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    error_out(NULL, fmt, ap);
+    va_end(ap);
+}
+
+void uc_error_for(const char *id, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    error_out(id, fmt, ap);
+    va_end(ap);
 }
 
 yyjson_doc *uc_read_cmd(void) {

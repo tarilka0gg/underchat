@@ -54,6 +54,7 @@ fn method_label(m: &str) -> &str {
         "phone" => "phone number",
         "password" => "e-mail and password",
         "token" => "token (advanced)",
+        "bot" => "bot token — sign in as a bot from @BotFather",
         _ => m,
     }
 }
@@ -105,7 +106,7 @@ impl Login {
                     }
                     Some("phone") => self.set_step(Step::Phone),
                     Some("password") => self.set_step(Step::Email),
-                    Some("token") => self.set_step(Step::Token),
+                    Some("token" | "bot") => self.set_step(Step::Token),
                     _ => {}
                 },
                 _ => {}
@@ -154,7 +155,10 @@ impl Login {
                     }
                     Step::Token => {
                         self.wait("checking the token…");
-                        return Action::Send(json!({ "cmd": "token", "value": v }));
+                        return Action::Send(match self.net {
+                            Net::Telegram => json!({ "cmd": "login", "method": "bot", "token": v }),
+                            _ => json!({ "cmd": "token", "value": v }),
+                        });
                     }
                     _ => {}
                 }

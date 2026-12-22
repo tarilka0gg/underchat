@@ -14,7 +14,7 @@ its session there (TDLib database, whatsmeow sqlite, Discord token file).
 | cmd | fields | meaning |
 |---|---|---|
 | `start` | Telegram only: `api_id` (int), `api_hash` (str) | First command. The helper opens its session and reports an `auth` event. |
-| `login` | `method`: `"qr"` or `"phone"`; `phone` (str, with "+") when the method is phone | Begin login. Discord: `qr` (the desktop app's remote-auth gateway; the code rotates every few minutes) or anything else for the method picker. |
+| `login` | `method`: `"qr"`, `"phone"` or (Telegram) `"bot"`; `phone` (str, with "+") when the method is phone, `token` when it is bot | Begin login. Discord: `qr` (the desktop app's remote-auth gateway; the code rotates every few minutes) or anything else for the method picker. |
 | `code` | `value` | Telegram login code. |
 | `password` | `value` | Telegram 2FA password. |
 | `token` | `value` | Discord token. |
@@ -265,3 +265,48 @@ cut into RTP (PT 105, VP8 descriptor with picture id), sealed like audio; op
 a frame file (our user id in `videos`). Engine in: {"camera":bool},
 {"test_video":bool}, {"camera_device":path}; out {"my_video":"camera|test|off"}.
 Helper: `{"cmd":"video","mode"}`; op 4 self_video follows it.
+
+## v24: requests with an id, search (2026-12-22)
+
+`history`, `search` and `send` take an optional `"id"` (up to 40 characters).
+Every event that answers such a command carries it as `"for"`, and the hub
+gives those events to the window that asked, no other: a script paging through
+a chat leaves no holes in an open window. The hub puts the window's number
+before the id on its way to the helper and takes it off again.
+
+- `history` with an id: its `message` events and `history_done` carry `for`.
+  `history_done` may have `"note"`: what the reader should know (WhatsApp:
+  older messages were asked from the phone and come later).
+- `{"cmd":"search","id","chat"?,"query","limit"}` → `message` events with
+  `for`, then `{"ev":"search_done","for","note"?}`. Without `chat`, in all
+  chats. Telegram searches on its servers (searchChatMessages /
+  searchMessages); WhatsApp what chat.db holds, and `note` says so. Discord
+  has none: `chat --cli` reads the newest messages with `history` instead.
+- `send` with an id: the message comes to every window as before, then
+  `{"ev":"sent","for","chat","message":"<id>"}` once the network has it
+  (Telegram: updateMessageSendSucceeded, not the temporary message).
+- What goes wrong with any of them is an `error` with `for`, and it is the last
+  answer.
+
+- `send_file` with an id: as `send`.
+- A `chat` event with `"gone":true` (and order 0): the chat has left the list
+  (left, deleted or archived; Telegram).
+- Telegram: `{"cmd":"td","id","request":{"@type":…}}` makes any TDLib request.
+  The answer is `{"ev":"td","for","result"}`, or `sent` when the request puts a
+  message out (with `"scheduled":"1"` for one that waits for its time; that one
+  comes as a `message` only when it goes out), or an `error`. The helper checks
+  nothing: what scripts may ask is up to `chat --cli` (`NEVER` in
+  src/cli/telegram.rs).
+- Telegram, signed in as a bot: `{"ev":"bot_update","update"}` with TDLib's
+  updateNewCallbackQuery, updateNewInlineQuery, updateNewChatJoinRequest or
+  updateChatMember.
+
+`{"op":"linger","seconds"}` from a window to the hub: stay that long (up to 600)
+after the last window has left.
+
+`{"ev":"caught_up","up":<seconds>}` comes from the hub, not a helper: the end
+of what a window that joins a running helper is told, and how long that helper
+has been running.
+
+WhatsApp `media` and its `play` and `anim`, and Discord's, may carry `"path"`
+when the file is on disk already, as Telegram's do.

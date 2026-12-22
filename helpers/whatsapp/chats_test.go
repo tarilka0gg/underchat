@@ -1,9 +1,14 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
@@ -216,5 +221,128 @@ func TestReadOnThePhone(t *testing.T) {
 		MessageRange: &waSyncAction.SyncActionMessageRange{LastMessageTimestamp: proto.Int64(102)}}})
 	if unread() != 0 {
 		t.Fatalf("marked as read: %d", unread())
+	}
+}
+
+func shownIDs(rs []msgRow) (s string) {
+	for _, r := range rs {
+		s += r.id
+	}
+	return
+}
+
+func hdOf(parent string, t waE2E.MessageAssociation_AssociationType) *waE2E.Message {
+	return &waE2E.Message{
+		AssociatedChildMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("look")}}},
+		MessageContextInfo: &waE2E.MessageContextInfo{MessageAssociation: &waE2E.MessageAssociation{AssociationType: t.Enum(),
+			ParentMessageKey: &waCommon.MessageKey{ID: proto.String(parent)}}},
+	}
+}
+
+// The HD version WhatsApp sends after a photo is no message of its own.
+func TestSecondVersionsAreNotShown(t *testing.T) {
+	a := testApp(t)
+	photo := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("look")}}
+	hd := waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD
+	put(t, a, "a", 100, photo)
+	put(t, a, "b", 101, &waE2E.Message{Conversation: proto.String("hi")})
+	put(t, a, "c", 102, photo)
+	put(t, a, "D", 103, hdOf("c", hd)) // kept by an older version
+	put(t, a, "E", 104, hdOf("c", waE2E.MessageAssociation_MOTION_PHOTO))
+	if got := shownIDs(a.shown(group, "", 2)); got != "bc" {
+		t.Fatalf("newest two %q", got)
+	}
+	if got := shownIDs(a.shown(group, "", 50)); got != "abc" {
+		t.Fatalf("all %q", got)
+	}
+	jid, _ := types.ParseJID(group)
+	from, _ := types.ParseJID(ann)
+	come := func(id string, m *waE2E.Message, once bool) (msgRow, bool) {
+		return a.take(&events.Message{Message: m, IsViewOnce: once, Info: types.MessageInfo{ID: id, Timestamp: time.Unix(200, 0),
+			MessageSource: types.MessageSource{Chat: jid, Sender: from, IsGroup: true}}})
+	}
+	if _, ok := come("F", hdOf("c", hd), false); ok {
+		t.Fatal("a new one is not kept")
+	}
+	// without the photo it belongs to, it is the photo
+	r, ok := come("G", hdOf("gone", hd), false)
+	if !ok || kindOf(r.msg) != "photo" || text(r.msg) != "look" {
+		t.Fatalf("alone: %v %q %q", ok, kindOf(r.msg), text(r.msg))
+	}
+	// an album's photos are messages of their own
+	album := hdOf("c", waE2E.MessageAssociation_MEDIA_ALBUM)
+	if copyOf(album) != "" {
+		t.Fatal("an album's photo is no copy")
+	}
+	r, _ = come("H", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("psst")}}, true)
+	r, _ = a.store.getMsg(group, r.id)
+	if text(r.msg) != "[view once photo] psst" || mediaOf(r) != nil {
+		t.Fatalf("view once: %q %v", text(r.msg), mediaOf(r))
+	}
+	a.handle(&events.UndecryptableMessage{IsUnavailable: true, UnavailableType: events.UnavailableTypeViewOnce, Info: types.MessageInfo{ID: "I",
+		Timestamp: time.Unix(201, 0), MessageSource: types.MessageSource{Chat: jid, Sender: from, IsGroup: true}}})
+	if r, ok := a.store.getMsg(group, "I"); !ok || !strings.HasPrefix(text(r.msg), "[view once message") {
+		t.Fatalf("view once for the phone: %v %q", ok, text(r.msg))
+	}
+}
+
+func TestKindsHaveWords(t *testing.T) {
+	poll := &waE2E.PollCreationMessage{Name: proto.String("Tea?")}
+	for want, m := range map[string]*waE2E.Message{
+		"🖼 album: 3 photos, 1 video":           {AlbumMessage: &waE2E.AlbumMessage{ExpectedImageCount: proto.Uint32(3), ExpectedVideoCount: proto.Uint32(1)}},
+		"🖼 album":                              {AlbumMessage: &waE2E.AlbumMessage{}},
+		"📊 Tea?":                               {PollCreationMessageV5: poll},
+		"[this message is only on your phone]": {PlaceholderMessage: &waE2E.PlaceholderMessage{}},
+		"Sale\nToday": {InteractiveMessage: &waE2E.InteractiveMessage{Header: &waE2E.InteractiveMessage_Header{Title: proto.String("Sale")},
+			Body: &waE2E.InteractiveMessage_Body{Text: proto.String("Today")}}},
+		"[changed a message: the new text is only on your phone]": {SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+			SecretEncType: waE2E.SecretEncryptedMessage_MESSAGE_EDIT.Enum()}},
+		unknownText: {InteractiveMessage: &waE2E.InteractiveMessage{}},
+	} {
+		if got := text(m); got != want {
+			t.Errorf("%q, want %q", got, want)
+		}
+	}
+	if got := kindNames(&waE2E.Message{CommentMessage: &waE2E.CommentMessage{}}); got != "commentMessage" {
+		t.Errorf("names %q", got)
+	}
+}
+
+func TestSearchKeptMessages(t *testing.T) {
+	a := testApp(t)
+	put(t, a, "a", 100, &waE2E.Message{Conversation: proto.String("Привіт, світе")})
+	put(t, a, "b", 101, &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("ПРИВІТ again")}})
+	put(t, a, "c", 102, &waE2E.Message{Conversation: proto.String("bye")})
+	find := func(chat, q string, n int) string {
+		rows, err := a.store.search(chat, n, func(r msgRow) bool { return strings.Contains(strings.ToLower(text(r.msg)), q) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return shownIDs(rows)
+	}
+	if got := find("", "привіт", 9); got != "ba" {
+		t.Fatalf("all chats %q", got)
+	}
+	if got := find(group, "привіт", 1); got != "b" {
+		t.Fatalf("the newest one %q", got)
+	}
+	if got := find(ann, "привіт", 9); got != "" {
+		t.Fatalf("another chat %q", got)
+	}
+}
+
+func TestMediaSaysWhereItsFileIs(t *testing.T) {
+	a := testApp(t)
+	put(t, a, "v", 100, &waE2E.Message{AudioMessage: &waE2E.AudioMessage{PTT: proto.Bool(true)}})
+	r, _ := a.store.getMsg(group, "v")
+	play := func() map[string]any { return a.msgEvent(r)["media"].(map[string]any)["play"].(map[string]any) }
+	if _, ok := play()["path"]; ok {
+		t.Fatal("not fetched yet")
+	}
+	base, _ := a.onDisk("m:" + group + "|v")
+	os.MkdirAll(filepath.Dir(base), 0o700)
+	os.WriteFile(base+".ogg", []byte("x"), 0o600)
+	if play()["path"] != base+".ogg" {
+		t.Fatalf("path %v", play()["path"])
 	}
 }

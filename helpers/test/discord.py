@@ -29,6 +29,10 @@ class Discord(socketserver.StreamRequestHandler):
             if head.get("upgrade", "").lower() == "websocket":
                 return self.gateway(head["sec-websocket-key"])
             body = self.rfile.read(int(head.get("content-length", 0)))
+            if head.get("content-type", "").startswith("multipart/form-data"):
+                # a file with its message: "payload_json", then "files[0]"
+                assert b'name="files[0]"; filename=' in body, body
+                body = body.split(b"\r\n\r\n")[1].split(b"\r\n")[0]
             self.answer(method, path, json.loads(body or b"null"))
 
     def answer(self, method, path, body):
@@ -38,6 +42,8 @@ class Discord(socketserver.StreamRequestHandler):
             time.sleep(0.4 if body["content"] == "text 0" else 0)
             sent.append(body["content"])
             reply = {"id": str(1000 + len(sent)), "channel_id": "5", "content": body["content"], "author": {"id": "1", "username": "me"}}
+        elif "/messages?" in path:
+            reply = [{"id": "11", "channel_id": "5", "content": "old", "author": {"id": "2", "username": "ann"}}]
         data = json.dumps(reply).encode()
         self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
 
@@ -106,6 +112,19 @@ def check(helper, idle):
             ask(cmd="send", chat="5", text=f"text {i}")
         until(lambda: len(sent) == 8)
         assert sent == [f"text {i}" for i in range(8)], sent
+        # answers say which command they are for
+        ask(cmd="history", chat="5", limit=1, id="3:a")
+        until(lambda: any(e.get("for") == "3:a" for e in got_ev("history_done")))
+        assert [e["id"] for e in got_ev("message") if e.get("for") == "3:a"] == ["11"]
+        ask(cmd="send", chat="5", text="with an id", id="3:b")
+        until(lambda: got_ev("sent"))
+        done = got_ev("sent")[0]
+        assert done["for"] == "3:b" and any(e["id"] == done["message"] and e["mine"] and "for" not in e for e in got_ev("message")), done
+        ask(cmd="send_file", chat="5", path="/nowhere/at/all", id="3:c")
+        until(lambda: any(e.get("for") == "3:c" for e in got_ev("error")))
+        ask(cmd="send_file", chat="5", path=__file__, caption="a file", id="3:d")
+        until(lambda: any(e["for"] == "3:d" for e in got_ev("sent")))
+        assert sent[-2:] == ["with an id", "a file"], sent
         # waiting costs nothing, and stopping is still quick
         ticks = lambda: sum(int(open(f"/proc/{p.pid}/task/{t}/status").read().split("voluntary_ctxt_switches:")[1].split()[0]) for t in os.listdir(f"/proc/{p.pid}/task"))
         time.sleep(0.5)

@@ -64,6 +64,35 @@ def main(helper, threads=None):
                 assert [e["ev"] for e in run(helper, [chat(5), new(table(rows))], [])].count("message") == 1
     # a vote for everything in a long poll
     run(helper, [chat(5)], [{"cmd": "vote", "chat": "5", "message": "9", "options": [str(10**12 + i) for i in range(100)]}])
+    # answers say which command they are for, as the hub's ids tell them apart
+    said = lambda mid, text: {**message({"@type": "messageText", "text": {"text": text}}), "id": mid, "is_outgoing": True}
+    got = run(helper, [chat(5),
+        {"@type": "messages", "@extra": "hist:5:1:0\x1f3:cli1", "messages": [said(9, "a")]},
+        {"@type": "foundChatMessages", "@extra": "srch:5:5:0\nq: \"ж\n\x1f3:cli2", "messages": [said(8, "b")], "next_from_message_id": 0},
+        {"@type": "foundMessages", "@extra": "srch:1:0:0\nq\x1f3:cli3", "messages": [said(7, "c"), said(6, "over the limit")], "next_offset": "more"},
+        {"@type": "ok", "@extra": "td\x1f3:td1"}, {"@type": "error", "@extra": "td\x1f3:td2", "message": "CHAT_ADMIN_REQUIRED"},
+        {**said(103, "g"), "@extra": "td\x1f3:td3", "sending_state": {"@type": "messageSendingStatePending"}},
+        {"@type": "updateMessageSendSucceeded", "old_message_id": 103, "message": said(203, "g")},
+        {"@type": "updateNewCallbackQuery", "id": "77", "chat_id": 5},
+        {"@type": "error", "@extra": "hist:6:1:0\x1f3:cli4", "message": "Chat not found"},
+        {**said(100, "d"), "@extra": "send\x1f3:cli5"}, {**said(101, "e"), "@extra": "send\x1f3:cli6"}, {**said(102, "f"), "@extra": "send"},
+        {"@type": "updateMessageSendSucceeded", "old_message_id": 100, "message": said(200, "d")},
+        {"@type": "updateMessageSendFailed", "old_message_id": 101, "message": said(101, "e"), "error": {"message": "NO"}},
+        {"@type": "updateMessageSendSucceeded", "old_message_id": 102, "message": said(202, "f")}],
+        [{"cmd": "search", "chat": "5", "query": 'say "ж"\n', "limit": 3, "id": "3:cli7"}, {"cmd": "search", "query": "x"}, {"cmd": "search", "chat": "x", "query": "x", "id": "3:cli8"},
+         {"cmd": "history", "chat": "5", "id": "3:cli9"}, {"cmd": "send", "chat": "5", "text": "hi", "id": "3:cli10"},
+         {"cmd": "td", "id": "3:td4", "request": {"@type": "getChat", "chat_id": 5, "@extra": "mine"}}, {"cmd": "td", "id": "3:td5"}])
+    assert [e["update"]["id"] for e in got if e["ev"] == "bot_update"] == ["77"]
+    # a chat left or deleted leaves the list
+    gone = run(helper, [chat(6), {"@type": "updateChatLastMessage", "chat_id": 6, "positions": []}], [])
+    assert [e["order"] for e in gone if e["ev"] == "chat" and e["id"] == "6"][-1:] == [0], gone
+    assert [e.get("gone") for e in gone if e["ev"] == "chat" and e["id"] == "6"][-1], gone
+    td = sorted((e["for"], e["ev"]) for e in got if e.get("for", "").startswith("3:td"))
+    assert td == [("3:td1", "td"), ("3:td2", "error"), ("3:td3", "sent"), ("3:td5", "error")], td
+    answers = sorted((e["for"], e["ev"], e.get("id") or e.get("message") or e.get("text")) for e in got if e.get("for", "").startswith("3:cli"))
+    assert answers == [("3:cli1", "history_done", None), ("3:cli1", "message", "9"), ("3:cli2", "message", "8"), ("3:cli2", "search_done", None),
+                       ("3:cli3", "message", "7"), ("3:cli3", "search_done", None), ("3:cli4", "error", "Chat not found"), ("3:cli5", "sent", "200"),
+                       ("3:cli6", "error", "message not sent: NO"), ("3:cli8", "error", "search: no chat x")], answers
     # commands while the people and chats they look up still arrive
     people = [{"@type": "updateUser", "user": {"id": 100 + i, "first_name": f"User {i}"}} for i in range(3000)]
     both = [u for i, p in enumerate(people) for u in (p, chat(100 + i))]

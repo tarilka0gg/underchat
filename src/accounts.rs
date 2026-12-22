@@ -87,6 +87,15 @@ pub fn telegram_app() -> Option<(i64, String)> {
     Some((v["api_id"].as_i64()?, v["api_hash"].as_str()?.to_string()))
 }
 
+/// A helper's first command. The Telegram helper finds its app id itself;
+/// telegram.json overrides it.
+pub fn start_command(net: Net) -> Value {
+    match (net, telegram_app()) {
+        (Net::Telegram, Some((api_id, api_hash))) => json!({ "cmd": "start", "api_id": api_id, "api_hash": api_hash }),
+        _ => json!({ "cmd": "start" }),
+    }
+}
+
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(dir) = path.parent() {

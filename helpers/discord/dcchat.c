@@ -474,12 +474,46 @@ static void call_text(yyjson_val *m, const char *author, char *out, size_t cap, 
     else snprintf(out, cap, "📞 call · %lld h %lld min", secs / 3600, secs / 60 % 60);
 }
 
+/* where a file id is fetched from and kept; 0 when it is none of ours */
+static int file_place(const char *file, char *url, size_t ucap, char *path, size_t pcap) {
+    char ext[8] = ".png";
+    if (!strncmp(file, "u:", 2)) {
+        snprintf(url, ucap, "%s", file + 2);
+        /* the extension from the path */
+        const char *q = strchr(url, '?'), *end = q ? q : url + strlen(url), *dot = end;
+        while (dot > url && *dot != '.' && *dot != '/') dot--;
+        if (*dot == '.' && end - dot <= 5) snprintf(ext, sizeof ext, "%.*s", (int)(end - dot), dot);
+        else snprintf(ext, sizeof ext, ".bin");
+        if (strstr(url, "format=jpeg")) snprintf(ext, sizeof ext, ".jpg");
+    } else if (!strncmp(file, "a:", 2)) {
+        snprintf(url, ucap, "https://cdn.discordapp.com/avatars/%s.png?size=256", file + 2);
+    } else if (!strncmp(file, "g:", 2)) {
+        snprintf(url, ucap, "https://cdn.discordapp.com/icons/%s.png?size=256", file + 2);
+    } else if (!strncmp(file, "c:", 2)) {
+        snprintf(url, ucap, "https://cdn.discordapp.com/channel-icons/%s.png?size=256", file + 2);
+    } else if (!strncmp(file, "e:", 2)) {
+        snprintf(url, ucap, "https://cdn.discordapp.com/emojis/%s.png?size=96", file + 2);
+    } else {
+        return 0;
+    }
+    snprintf(path, pcap, "%s/files/%016lx%s", dir, hs(file), ext);
+    return 1;
+}
+
+/* "path" on m when the file is on disk */
+static void add_path(yyjson_mut_doc *d, yyjson_mut_val *m, const char *file) {
+    char url[2200], path[4400];
+    struct stat sb;
+    if (file_place(file, url, sizeof url, path, sizeof path) && stat(path, &sb) == 0 && sb.st_size > 0) yyjson_mut_obj_add_strcpy(d, m, "path", path);
+}
+
 static void put_media(yyjson_mut_doc *d, yyjson_mut_val *o, const char *kind, const char *file, long w, long h) {
     yyjson_mut_val *m = yyjson_mut_obj(d);
     yyjson_mut_obj_add_str(d, m, "kind", kind);
     yyjson_mut_obj_add_strcpy(d, m, "file", file);
     yyjson_mut_obj_add_int(d, m, "w", w > 0 ? w : 320);
     yyjson_mut_obj_add_int(d, m, "h", h > 0 ? h : 240);
+    add_path(d, m, file);
     yyjson_mut_obj_add_val(d, o, "media", m);
 }
 
@@ -637,6 +671,7 @@ static yyjson_mut_doc *msg_doc(yyjson_val *m, const char *chat_id, int context) 
             yyjson_mut_obj_add_strcpy(d, play, "file", f);
             yyjson_mut_obj_add_int(d, play, "duration", 0);
             yyjson_mut_obj_add_int(d, play, "size", yyjson_get_int(get(x, "size")));
+            add_path(d, play, f);
             yyjson_mut_obj_add_val(d, md, "play", play);
             have_media = 1;
         } else {
@@ -674,6 +709,7 @@ static yyjson_mut_doc *msg_doc(yyjson_val *m, const char *chat_id, int context) 
                 snprintf(f, sizeof f, "u:%s", vu);
                 yyjson_mut_obj_add_strcpy(d, an, "file", f);
                 yyjson_mut_obj_add_str(d, an, "format", "mp4");
+                add_path(d, an, f);
                 yyjson_mut_obj_add_val(d, md, "anim", an);
             }
             have_media = 1;
@@ -739,12 +775,16 @@ static yyjson_mut_doc *msg_doc(yyjson_val *m, const char *chat_id, int context) 
     return d;
 }
 
-static void emit_msg(yyjson_val *m, const char *chat, int context) {
+/* id: of the command it answers, for `for` (NULL = none) */
+static void emit_msg_for(yyjson_val *m, const char *chat, int context, const char *id) {
     pthread_mutex_lock(&mu);
     yyjson_mut_doc *d = msg_doc(m, chat, context);
     pthread_mutex_unlock(&mu);
+    if (d && id) yyjson_mut_obj_add_strcpy(d, yyjson_mut_doc_get_root(d), "for", id);
     if (d) uc_emit_doc(d);
 }
+
+static void emit_msg(yyjson_val *m, const char *chat, int context) { emit_msg_for(m, chat, context, NULL); }
 
 /* ---- REST ---- */
 
@@ -799,15 +839,18 @@ static long rest(const char *method, const char *path, const char *json, buf *b)
 }
 
 /* Discord's own words for a failure */
-static void rest_error(const char *what, long status, buf *b) {
+/* (id: of the command that failed) */
+static void rest_error_for(const char *id, const char *what, long status, buf *b) {
     yyjson_doc *r = yyjson_read(b->p ? b->p : "", b->n, 0);
     const char *m = uc_str(yyjson_doc_get_root(r), "message");
-    if (status == 0) uc_error("%s: can't reach Discord", what);
-    else uc_error("%s: %s", what, m ? m : "Discord refused");
+    if (status == 0) uc_error_for(id, "%s: can't reach Discord", what);
+    else uc_error_for(id, "%s: %s", what, m ? m : "Discord refused");
     yyjson_doc_free(r);
 }
 
-static void cmd_history(const char *chat, const char *before, int limit) {
+static void rest_error(const char *what, long status, buf *b) { rest_error_for(NULL, what, status, b); }
+
+static void cmd_history(const char *chat, const char *before, int limit, const char *id) {
     char path[200];
     if (limit <= 0 || limit > 100) limit = 50;
     snprintf(path, sizeof path, "/channels/%s/messages?limit=%d%s%s", chat, limit, before ? "&before=" : "", before ? before : "");
@@ -821,15 +864,15 @@ static void cmd_history(const char *chat, const char *before, int limit) {
         yyjson_doc *r = yyjson_read(b.p, b.n, 0);
         size_t i, n;
         yyjson_val *m;
-        yyjson_arr_foreach(yyjson_doc_get_root(r), i, n, m) emit_msg(m, chat, 0);
+        yyjson_arr_foreach(yyjson_doc_get_root(r), i, n, m) emit_msg_for(m, chat, 0, id);
         yyjson_doc_free(r);
     } else if (st == 403) {
-        uc_error("you can't read this channel");
+        uc_error_for(id, "you can't read this channel");
     } else {
-        rest_error("history", st, &b);
+        rest_error_for(id, "history", st, &b);
     }
     free(b.p);
-    uc_emit("history_done", "chat", chat, NULL);
+    uc_emit("history_done", "chat", chat, id ? "for" : NULL, id, NULL);
 }
 
 /* one message (users can't ask for it alone: the one around it) */
@@ -866,7 +909,7 @@ static char *nonce(void) {
     return s;
 }
 
-static void cmd_send(const char *chat, const char *text, const char *reply_to) {
+static void cmd_send(const char *chat, const char *text, const char *reply_to, const char *id) {
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *o = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, o);
@@ -889,16 +932,26 @@ static void cmd_send(const char *chat, const char *text, const char *reply_to) {
     if (st == 200) {
         yyjson_doc *r = yyjson_read(b.p, b.n, 0);
         emit_msg(yyjson_doc_get_root(r), chat, 0);
+        const char *mid = uc_str(yyjson_doc_get_root(r), "id");
+        if (id && mid) uc_emit("sent", "for", id, "chat", chat, "message", mid, NULL);
         yyjson_doc_free(r);
     } else {
-        rest_error("not sent", st, &b);
+        rest_error_for(id, "not sent", st, &b);
     }
     free(b.p);
 }
 
-static void cmd_send_file(const char *chat, const char *file, const char *caption, const char *reply_to) {
+static void cmd_send_file(const char *chat, const char *file, const char *caption, const char *reply_to, const char *id) {
+    /* (curl would leave the file out and post the caption alone) */
+    if (!file || access(file, R_OK)) {
+        uc_error_for(id, "file not sent: can't read %s", file ? file : "it");
+        return;
+    }
     CURL *c = curl_easy_init();
-    if (!c) return;
+    if (!c) {
+        uc_error_for(id, "file not sent");
+        return;
+    }
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *o = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, o);
@@ -943,9 +996,11 @@ static void cmd_send_file(const char *chat, const char *file, const char *captio
     if (rc == CURLE_OK && st == 200) {
         yyjson_doc *r = yyjson_read(b.p, b.n, 0);
         emit_msg(yyjson_doc_get_root(r), chat, 0);
+        const char *mid = uc_str(yyjson_doc_get_root(r), "id");
+        if (id && mid) uc_emit("sent", "for", id, "chat", chat, "message", mid, NULL);
         yyjson_doc_free(r);
     } else {
-        rest_error("file not sent", rc == CURLE_OK ? st : 0, &b);
+        rest_error_for(id, "file not sent", rc == CURLE_OK ? st : 0, &b);
     }
     free(b.p);
 }
@@ -1122,28 +1177,8 @@ static void cmd_custom_emoji(const char *ids) {
 /* ---- files ---- */
 
 static void cmd_download(const char *file) {
-    char url[2200], ext[8] = ".png";
-    if (!strncmp(file, "u:", 2)) {
-        snprintf(url, sizeof url, "%s", file + 2);
-        /* the extension from the path */
-        const char *q = strchr(url, '?'), *end = q ? q : url + strlen(url), *dot = end;
-        while (dot > url && *dot != '.' && *dot != '/') dot--;
-        if (*dot == '.' && end - dot <= 5) snprintf(ext, sizeof ext, "%.*s", (int)(end - dot), dot);
-        else snprintf(ext, sizeof ext, ".bin");
-        if (strstr(url, "format=jpeg")) snprintf(ext, sizeof ext, ".jpg");
-    } else if (!strncmp(file, "a:", 2)) {
-        snprintf(url, sizeof url, "https://cdn.discordapp.com/avatars/%s.png?size=256", file + 2);
-    } else if (!strncmp(file, "g:", 2)) {
-        snprintf(url, sizeof url, "https://cdn.discordapp.com/icons/%s.png?size=256", file + 2);
-    } else if (!strncmp(file, "c:", 2)) {
-        snprintf(url, sizeof url, "https://cdn.discordapp.com/channel-icons/%s.png?size=256", file + 2);
-    } else if (!strncmp(file, "e:", 2)) {
-        snprintf(url, sizeof url, "https://cdn.discordapp.com/emojis/%s.png?size=96", file + 2);
-    } else {
-        return;
-    }
-    char path[4400], tmp[4500];
-    snprintf(path, sizeof path, "%s/files/%016lx%s", dir, hs(file), ext);
+    char url[2200], path[4400], tmp[4500];
+    if (!file_place(file, url, sizeof url, path, sizeof path)) return;
     struct stat sb;
     if (stat(path, &sb) == 0 && sb.st_size > 0) {
         uc_emit("file", "file", file, "path", path, NULL);
@@ -1503,14 +1538,14 @@ static void *job(void *arg) {
     slots--;
     pthread_mutex_unlock(&slots_mu);
     if (!strcmp(cmd, "history") && chat)
-        cmd_history(chat, uc_str(c, "before"), (int)yyjson_get_int(get(c, "limit")));
+        cmd_history(chat, uc_str(c, "before"), (int)yyjson_get_int(get(c, "limit")), uc_str(c, "id"));
     else if (!strcmp(cmd, "send") && chat) {
         char *text = with_mentions(uc_str(c, "text"), get(c, "mentions"));
-        cmd_send(chat, text, uc_str(c, "reply_to"));
+        cmd_send(chat, text, uc_str(c, "reply_to"), uc_str(c, "id"));
         free(text);
     }
     else if (!strcmp(cmd, "send_file") && chat && uc_str(c, "path"))
-        cmd_send_file(chat, uc_str(c, "path"), uc_str(c, "caption"), uc_str(c, "reply_to"));
+        cmd_send_file(chat, uc_str(c, "path"), uc_str(c, "caption"), uc_str(c, "reply_to"), uc_str(c, "id"));
     else if (!strcmp(cmd, "read") && chat && msg)
         cmd_read(chat, msg);
     else if (!strcmp(cmd, "get") && chat && msg)
@@ -1538,7 +1573,7 @@ static void *job(void *arg) {
         cmd_gifs(uc_str(c, "query"));
     else if (!strcmp(cmd, "send_gif") && chat && uc_str(c, "file") && !strncmp(uc_str(c, "file"), "gif:", 4))
         /* a GIF goes as its Tenor link: Discord shows it as a GIF */
-        cmd_send(chat, uc_str(c, "file") + 4, uc_str(c, "reply_to"));
+        cmd_send(chat, uc_str(c, "file") + 4, uc_str(c, "reply_to"), NULL);
     pthread_mutex_lock(&slots_mu);
     slots++;
     if (j.text) turn++;
@@ -1596,7 +1631,7 @@ int dc_cmd(const char *cmd, yyjson_val *c) {
     static const char *slow[] = {"history", "send", "send_file", "read", "get", "edit", "delete", "react", "download", "topics", "vote", "stickers", "gif_search", "send_gif", "previews", "press"};
     for (size_t i = 0; i < sizeof slow / sizeof *slow; i++)
         if (!strcmp(cmd, slow[i])) {
-            if (!*token) { uc_error("not logged in to Discord"); return 1; }
+            if (!*token) { uc_error_for(uc_str(c, "id"), "not logged in to Discord"); return 1; }
             job_t *j = malloc(sizeof *j);
             j->json = yyjson_val_write(c, 0, NULL);
             j->text = !strcmp(cmd, "send") || !strcmp(cmd, "send_gif");

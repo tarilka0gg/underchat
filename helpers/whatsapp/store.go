@@ -122,6 +122,23 @@ func (d *db) history(chat, before string, limit int) []msgRow {
 	return out
 }
 
+// search: up to `limit` messages that `match`, the newest first, in one chat
+// or ("") all.
+func (d *db) search(chat string, limit int, match func(msgRow) bool) ([]msgRow, error) {
+	rows, err := d.Query(`SELECT `+msgCols+` FROM msgs WHERE ?1 = '' OR chat = ?1 ORDER BY ts DESC, rowid DESC`, chat)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []msgRow
+	for len(out) < limit && rows.Next() {
+		if r, err := scanMsg(rows); err == nil && match(r) {
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
 func (d *db) lastMsg(chat string) (msgRow, bool) {
 	r, err := scanMsg(d.QueryRow(`SELECT `+msgCols+` FROM msgs WHERE chat = ? ORDER BY ts DESC, rowid DESC LIMIT 1`, chat))
 	return r, err == nil

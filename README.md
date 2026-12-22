@@ -126,7 +126,7 @@ Linux only. You need:
 The first run also builds TDLib and libdave into `~/.cache/underchat-build`,
 which takes a while; later runs reuse them.
 
-`cargo test`, `go test` in `helpers/whatsapp` and `make -C helpers check` (the C
+`cargo test` (needs Python 3), `go test` in `helpers/whatsapp` and `make -C helpers check` (the C
 helpers against stand-ins for Telegram and Discord, with memory checks) run
 without an account.
 
@@ -147,6 +147,84 @@ Telegram needs an app id: get your own at <https://my.telegram.org> and put
 
 Everything an account keeps (sessions, the message cache, downloaded files)
 is in `~/.local/share/underchat`; settings are in `~/.config/underchat`.
+
+## Scripting
+
+`chat --cli` reads, searches and sends without the window, with the same
+accounts, and beside open windows:
+
+```sh
+chat --cli accounts                                # id, network, name
+chat --cli chats telegram-1766200000 --limit 5     # id, unread, last time, title, last text
+chat --cli find telegram-1766200000 ann            # chats by title
+chat --cli history telegram-1766200000 12345 --since 2h
+chat --cli search telegram-1766200000 12345 "train tickets"
+echo "build done" | chat --cli send telegram-1766200000 12345 -
+```
+
+`--json` prints one JSON object a line with the fields of
+[docs/PROTOCOL.md](docs/PROTOCOL.md) (message ids for `--before` too). `send`
+ends with 0 only once the network has the message; errors go to stderr, with
+status 1. Without a CHAT, `search` looks in all of them. Telegram searches on
+its servers, WhatsApp in what this computer has, Discord in the newest messages
+(1000 of a chat; without a CHAT, 100 of each of the 10 newest direct chats).
+`chat --cli help` has the rest. After a command the sessions stay up for 90
+seconds, so the next one answers at once (`UC_LINGER=5` for less).
+
+On Telegram there is everything else as well:
+
+```sh
+chat --cli poll ACC @group "Lunch?" Pizza Soup --public --for 2h
+chat --cli votes ACC @group '#812' --voters       # who voted for what
+chat --cli mute ACC @group '#812' --for 1d        # whoever wrote message 812
+chat --cli ban ACC @group @spammer --purge
+chat --cli permissions ACC @group -photos         # what members may do
+chat --cli set ACC @channel about "News, daily"
+chat --cli send ACC @channel "Good morning" --at 09:00 --silent
+chat --cli press ACC @somebot '#40' Yes           # a bot's button
+chat --cli td ACC getChatStatistics '{"chat_id":-1001234567890}'
+```
+
+`help polls`, `help people`, `help groups`, `help bots` and so on show one part.
+`td` makes any TDLib request that reads, `td-do` any other, except those about
+signing in, passwords, sessions, money and calls.
+
+**Bots.** Use one as you do in the window (`start`, `commands`, `buttons`,
+`press`, `inline`), or be one: add a Telegram account and choose "bot token".
+`watch` then also gives the buttons people press and the requests to join,
+`answer` answers a press, `send --buttons 'Yes=yes,No=no'` adds buttons and
+`bot-commands` sets the commands. (Telegram gives bots no chat list and no old
+messages.)
+
+## AI agents
+
+`chat --mcp` offers the same commands to an AI agent over MCP. The sessions stay
+open, so a call takes milliseconds, and answers are short (`--compact`, texts cut
+after 400 letters; `--brief N` changes that). For Claude Code:
+
+```sh
+claude mcp add chat -- chat --mcp
+```
+
+It has three tools, so that you can allow reading for good and be asked about the
+rest: `chat_read`, `chat_send` and `chat_admin`.
+
+`~/.config/underchat/agents` says what agents and scripts may do. Without it:
+
+```ini
+# read, send, admin (groups, channels, td-do), files (send files of this computer)
+allow = read, send, admin
+# only these accounts, only these chats (ids), and never these
+accounts = all
+chats = all
+hide_chats =
+# login codes in messages, phone numbers (WhatsApp ids too: w:1a2b3c4d)
+hide = codes, phones
+```
+
+With `chats` or `hide_chats`, `td`, `td-do` and invite links are off, as they
+could reach past them. A mistake in the file allows nothing. This is a fence for a
+helpful agent, not a wall: a program that runs as you can read your files.
 
 ## Keys
 

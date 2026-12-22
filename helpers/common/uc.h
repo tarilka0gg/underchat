@@ -8,6 +8,8 @@ void uc_emit(const char *ev, ...);
 /* Emit an auth event: uc_auth("qr", "link", link, NULL). */
 #define uc_auth(state, ...) uc_emit("auth", "state", state, __VA_ARGS__)
 void uc_error(const char *fmt, ...);
+/* The same, as the answer to the command with this id (NULL or "": to all). */
+void uc_error_for(const char *id, const char *fmt, ...);
 /* Emit a ready-made object (takes ownership of doc). */
 void uc_emit_doc(yyjson_mut_doc *doc);
 /* Read one stdin line as JSON; NULL on EOF. Caller frees with yyjson_doc_free. */
