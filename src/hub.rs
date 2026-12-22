@@ -108,6 +108,13 @@ impl Hub {
         Ok(Hub { out: Arc::new(Mutex::new(stream)) })
     }
 
+    /// A line to nobody, and its other end: for tests.
+    #[cfg(test)]
+    pub fn stand_in() -> (Hub, UnixStream) {
+        let (a, b) = UnixStream::pair().expect("a socket pair");
+        (Hub { out: Arc::new(Mutex::new(a)) }, b)
+    }
+
     fn write(&self, v: Value) {
         let mut line = v.to_string();
         line.push('\n');

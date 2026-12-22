@@ -664,6 +664,98 @@ const ACTION_TIME: Duration = Duration::from_secs(6);
 const TRIM_TIME: Duration = Duration::from_secs(30);
 
 impl App {
+    fn new(
+        accounts: Vec<Account>,
+        config: config::Config,
+        hub: hub::Hub,
+        tx: Sender<Event>,
+        transfer: Option<underlay::kitty::Transfer>,
+        cell: (u16, u16),
+    ) -> App {
+        let screen = if accounts.is_empty() { Screen::Accounts(0, false) } else { Screen::Chats };
+        App {
+            chats: Vec::new(),
+            unsorted: None,
+            tab: 0,
+            sel: 0,
+            focus: Focus::List,
+            draft: text::Draft::default(),
+            writing_in: None,
+            unsent: HashMap::new(),
+            focused: true,
+            aside: String::new(),
+            scroll: 0,
+            held: None,
+            quit: false,
+            screen,
+            accounts,
+            helpers: HashMap::new(),
+            hub,
+            tx,
+            methods: HashMap::new(),
+            expanded: HashSet::new(),
+            status: None,
+            files: HashMap::new(),
+            asked: HashSet::new(),
+            pics: pics::Pics::new(),
+            tiles: transfer.map(tiles::Tiles::new),
+            cell,
+            config,
+            search: None,
+            filter: String::new(),
+            help: None,
+            viewer: None,
+            no_pics: false,
+            playing: None,
+            picker: None,
+            editing: None,
+            reacting: None,
+            custom_emoji: HashMap::new(),
+            jump: None,
+            find: None,
+            new_from: None,
+            links: None,
+            presence: HashMap::new(),
+            actions: HashMap::new(),
+            confirm_delete: None,
+            call: None,
+            bell: false,
+            feeds: HashMap::new(),
+            hist_max: usize::MAX,
+            call_view: false,
+            dev_pick: None,
+            dev_desc: HashMap::new(),
+            voice_here: HashMap::new(),
+            last_shown: None,
+            recent_emoji: Vec::new(),
+            picker_last: HashMap::new(),
+            asked_preview: HashSet::new(),
+            button_pick: None,
+            kb_sel: None,
+            bot_commands: HashMap::new(),
+            emoji_asked: HashSet::new(),
+            mention: None,
+            mention_off: None,
+            mentions_used: Vec::new(),
+            inline_wait: None,
+            inline_hints: HashMap::new(),
+            inline_more: None,
+            stickers: HashMap::new(),
+            freeze_anim: false,
+            volume: 1.0,
+            muted_from: None,
+            msel: None,
+            animating: false,
+            clock: Instant::now(),
+            anim_delay: 1000,
+            reply: None,
+            attach: None,
+            picking_file: false,
+            asked_ctx: HashSet::new(),
+            hits: Hits::default(),
+        }
+    }
+
     fn tab_net(&self) -> Option<Net> {
         [None, Some(Net::Telegram), Some(Net::WhatsApp), Some(Net::Discord)][self.tab]
     }
@@ -4720,7 +4812,7 @@ impl App {
         if let Some((af, format, px)) = anim
             && let Some(path) = self.file_path(account, af)
         {
-            let key = format!("{account}/{af}/anim/{cols}x{rows}/{style:?}/{scale}/{fill}/{round}");
+            let key = format!("{path}/anim/{cols}x{rows}/{style:?}/{scale}/{fill}/{round}");
             if !self.pics.failed(&key) {
                 job = Some(pics::Job { key, path: path.into(), cols, rows, cell: self.cell, style, scale, fill, anim: Some((format.to_string(), px)), round });
             }
@@ -4742,7 +4834,9 @@ impl App {
             return Shown::Waiting;
         }
         let Some(path) = self.file_path(account, file) else { return Shown::Waiting };
-        let key = format!("{account}/{file}/{cols}x{rows}/{style:?}/{scale}/{fill}/{round}");
+        // by its place on disk: file ids are the helper's own, and one
+        // started again gives them to other pictures
+        let key = format!("{path}/{cols}x{rows}/{style:?}/{scale}/{fill}/{round}");
         if self.pics.failed(&key) {
             return Shown::Failed;
         }
@@ -6139,88 +6233,7 @@ fn main() -> io::Result<()> {
         ),
     );
     let accounts = accounts::load();
-    let screen = if accounts.is_empty() { Screen::Accounts(0, false) } else { Screen::Chats };
-    let mut app = App {
-        chats: Vec::new(),
-        unsorted: None,
-        tab: 0,
-        sel: 0,
-        focus: Focus::List,
-        draft: text::Draft::default(),
-        writing_in: None,
-        unsent: HashMap::new(),
-        focused: true,
-        aside: String::new(),
-        scroll: 0,
-        held: None,
-        quit: false,
-        screen,
-        accounts,
-        helpers: HashMap::new(),
-        hub,
-        tx: tx_keep,
-        methods: HashMap::new(),
-        expanded: HashSet::new(),
-        status: None,
-        files: HashMap::new(),
-        asked: HashSet::new(),
-        pics: pics::Pics::new(),
-        tiles: transfer.map(tiles::Tiles::new),
-        cell,
-        config: config::Config::load(),
-        search: None,
-        filter: String::new(),
-        help: None,
-        viewer: None,
-        no_pics: false,
-        playing: None,
-        picker: None,
-        editing: None,
-        reacting: None,
-        custom_emoji: HashMap::new(),
-        jump: None,
-        find: None,
-        new_from: None,
-        links: None,
-        presence: HashMap::new(),
-        actions: HashMap::new(),
-        confirm_delete: None,
-        call: None,
-        bell: false,
-        feeds: HashMap::new(),
-        hist_max: usize::MAX,
-        call_view: false,
-        dev_pick: None,
-        dev_desc: HashMap::new(),
-        voice_here: HashMap::new(),
-        last_shown: None,
-        recent_emoji: Vec::new(),
-        picker_last: HashMap::new(),
-        asked_preview: HashSet::new(),
-        button_pick: None,
-        kb_sel: None,
-        bot_commands: HashMap::new(),
-        emoji_asked: HashSet::new(),
-        mention: None,
-        mention_off: None,
-        mentions_used: Vec::new(),
-        inline_wait: None,
-        inline_hints: HashMap::new(),
-        inline_more: None,
-        stickers: HashMap::new(),
-        freeze_anim: false,
-        volume: 1.0,
-        muted_from: None,
-        msel: None,
-        animating: false,
-        clock: Instant::now(),
-        anim_delay: 1000,
-        reply: None,
-        attach: None,
-        picking_file: false,
-        asked_ctx: HashSet::new(),
-        hits: Hits::default(),
-    };
+    let mut app = App::new(accounts, config::Config::load(), hub, tx_keep, transfer, cell);
     let ids: Vec<String> = app.accounts.iter().map(|a| a.id.clone()).collect();
     for id in ids {
         app.start_helper(&id);
@@ -6372,6 +6385,50 @@ mod tests {
         // letters of other alphabets and US keys stay as they are
         assert_eq!(latin('q'), 'q');
         assert_eq!(latin('ä'), 'ä');
+    }
+
+    fn account(id: &str, net: Net) -> Account {
+        Account { id: id.into(), net, name: "Me".into(), user: "1".into(), saved: true, state: State::Ready }
+    }
+
+    /// A window with these accounts, no terminal, and the hub's end of its line.
+    fn window(accounts: Vec<Account>) -> (App, std::os::unix::net::UnixStream) {
+        let (hub, other) = hub::Hub::stand_in();
+        let (tx, _) = channel();
+        let mut app = App::new(accounts, config::Config::default(), hub, tx, None, (8, 16));
+        for id in app.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+            app.helpers.insert(id.clone(), app.hub.helper(&id));
+        }
+        (app, other)
+    }
+
+    #[test]
+    fn a_helper_started_again_mixes_up_no_faces() {
+        let dir = std::env::temp_dir().join(format!("uc-faces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut app, _hub) = window(vec![account("tg", Net::Telegram)]);
+        let say = |app: &mut App, body: Value| app.on_event(Event { account: "tg".into(), body: Some(body) });
+        let mut draw = |app: &mut App| {
+            let mut out = Vec::new();
+            app.draw_file(&mut out, "tg", "7", 0, 0, (4, 2), 0, 2)
+        };
+        let mut face = |name: &str, red: u8| {
+            let p = dir.join(name);
+            image::RgbImage::from_pixel(8, 8, image::Rgb([red, 0, 0])).save(&p).unwrap();
+            json!({ "ev": "file", "file": "7", "path": p })
+        };
+        say(&mut app, face("ann.png", 250));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !matches!(draw(&mut app), Shown::Drawn) {
+            assert!(Instant::now() < end, "never drawn");
+            std::thread::sleep(Duration::from_millis(5));
+            app.pics.collect();
+        }
+        // file 7 is another person's from now on
+        say(&mut app, json!({ "ev": "restarting", "seconds": 0 }));
+        say(&mut app, face("bob.png", 10));
+        assert!(!matches!(draw(&mut app), Shown::Drawn), "Ann's face shown for Bob");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Needs a display with a picture in its clipboard, e.g. Xvfb + xclip:
