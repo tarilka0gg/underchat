@@ -97,6 +97,20 @@ impl Helper {
     }
 }
 
+impl Helper {
+    /// How a helper that closed its output ended (status or signal).
+    pub fn ending(&mut self) -> String {
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.to_string(),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => return e.to_string(),
+            }
+        }
+        "it closed its output but still runs".into()
+    }
+}
+
 impl Drop for Helper {
     fn drop(&mut self) {
         self.cmd("quit");

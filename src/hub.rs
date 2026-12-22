@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long the hub waits for a window after the last one left.
 const LINGER: Duration = Duration::from_secs(5);
@@ -573,13 +573,19 @@ pub fn serve() -> std::io::Result<()> {
                         r.cache.keep(body);
                         json!({ "account": account, "ev": body })
                     }
-                    None => match r.crashed() {
-                        Some(wait) => json!({ "account": account, "exit": true, "again": wait }),
-                        None => {
-                            running.remove(&account);
-                            json!({ "account": account, "exit": true })
+                    None => {
+                        // in hub.log: the only trace a killed helper leaves
+                        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                        let how = r.helper.as_mut().map_or_else(String::new, |h| h.ending());
+                        eprintln!("{at} {account}: the helper stopped after {} s: {how}", r.since.elapsed().as_secs());
+                        match r.crashed() {
+                            Some(wait) => json!({ "account": account, "exit": true, "again": wait }),
+                            None => {
+                                running.remove(&account);
+                                json!({ "account": account, "exit": true })
+                            }
                         }
-                    },
+                    }
                 };
                 let line = line_of(&line);
                 windows.values().for_each(|w| w.send(&line));
