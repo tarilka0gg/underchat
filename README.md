@@ -126,6 +126,10 @@ Linux only. You need:
 The first run also builds TDLib and libdave into `~/.cache/underchat-build`,
 which takes a while; later runs reuse them.
 
+`cargo test`, `go test` in `helpers/whatsapp` and `make -C helpers check` (the C
+helpers against stand-ins for Telegram and Discord, with memory checks) run
+without an account.
+
 The release build targets x86-64-v3 (Haswell and newer, 2013+): see
 `.cargo/config.toml`. `release/make.sh` builds the release archive in an
 Ubuntu 24.04 container (podman); `FLAVOR=musl release/make.sh` the musl one in
