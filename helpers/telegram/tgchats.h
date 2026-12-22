@@ -18,6 +18,14 @@ bool tg_update(const char *type, yyjson_val *obj, const char *extra);
 
 /* id (here and below): the command's, for its answers' `for`; NULL = none */
 void tg_cmd_history(int64_t chat, int32_t topic, int64_t before, int limit, const char *id);
+/* the messages around one, or (after) those newer than it */
+void tg_cmd_history_near(int64_t chat, int32_t topic, int64_t message, bool after, int limit, const char *id);
+/* people, bots, groups, channels, messages and files with these words:
+ * `found` and `message` events, then `find_done`; more: what is only looked
+ * for when asked twice (who has a phone number) */
+void tg_cmd_find(const char *query, bool more, const char *id);
+/* the answer to a part of it (or not: false) */
+bool tg_find_answer(const char *type, yyjson_val *obj, const char *extra);
 /* messages containing query, in a chat (its topic) or, with uichat NULL, in
  * all: `message` events and `search_done` */
 void tg_cmd_search(const char *uichat, const char *query, int limit, const char *id);

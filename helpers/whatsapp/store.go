@@ -139,6 +139,27 @@ func (d *db) search(chat string, limit int, match func(msgRow) bool) ([]msgRow, 
 	return out, rows.Err()
 }
 
+// Up to `limit` messages newer than message `after`, oldest first.
+func (d *db) newer(chat, after string, limit int) []msgRow {
+	b, ok := d.getMsg(chat, after)
+	if !ok {
+		return nil
+	}
+	rows, err := d.Query(`SELECT `+msgCols+` FROM msgs WHERE chat = ?1 AND (ts > ?2 OR (ts = ?2 AND rowid > (SELECT rowid FROM msgs WHERE chat = ?1 AND id = ?3))) ORDER BY ts, rowid LIMIT ?4`,
+		chat, b.ts, after, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []msgRow
+	for rows.Next() {
+		if r, err := scanMsg(rows); err == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (d *db) lastMsg(chat string) (msgRow, bool) {
 	r, err := scanMsg(d.QueryRow(`SELECT `+msgCols+` FROM msgs WHERE chat = ? ORDER BY ts DESC, rowid DESC LIMIT 1`, chat))
 	return r, err == nil

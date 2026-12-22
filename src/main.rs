@@ -12,6 +12,7 @@ mod hub;
 mod input;
 mod letters;
 mod login;
+mod look;
 mod model;
 mod pics;
 mod player;
@@ -42,7 +43,7 @@ const PREFETCH_CHATS: usize = 3;
 /// Newest messages of a loaded chat whose pictures are fetched ahead.
 const PREFETCH_MESSAGES: usize = 60;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     /// The chat list (yt's list view).
     List,
@@ -508,7 +509,7 @@ struct App {
     /// Chats came or changed since the list was sorted: the chat that was
     /// selected then (account, id). Sorting once for a run of them, not for
     /// each: hundreds come at the start.
-    unsorted: Option<Option<(String, String)>>,
+    unsorted: Option<Option<look::Row>>,
     tab: usize,
     /// Index into `visible()`.
     sel: usize,
@@ -552,6 +553,13 @@ struct App {
     /// `/` search: the text being typed (Some while typing) and the filter.
     search: Option<String>,
     filter: String,
+    /// What the networks found for it.
+    look: look::Look,
+    /// The chat opened from what was found: it is the current one while it
+    /// is open, and the list stays at what was found.
+    opened: Option<(String, String)>,
+    /// The found message to show when the part of the chat around it comes.
+    seek: Option<String>,
     /// `?` help page open, and the line it starts at.
     help: Option<usize>,
     /// The picture viewer: the message (of the open chat) shown over 90 %
@@ -703,6 +711,9 @@ impl App {
             config,
             search: None,
             filter: String::new(),
+            look: look::Look::default(),
+            opened: None,
+            seek: None,
             help: None,
             viewer: None,
             no_pics: false,
@@ -778,6 +789,9 @@ impl App {
         let i = self.only_account().and_then(|cur| ids.iter().position(|x| x == cur)).map_or(0, |i| (i + 1) % ids.len());
         self.config.account = Some(ids[i].clone());
         self.config.save();
+        if self.looking_for() {
+            self.look_again();
+        }
         if let Some(a) = self.accounts.iter().find(|a| a.id == ids[i]) {
             let msg = format!("{} ({}): A for the next account", a.name, a.net.name());
             self.say(msg);
@@ -788,11 +802,12 @@ impl App {
 
     fn visible(&self) -> Vec<usize> {
         let net = self.tab_net();
-        let only = self.only_account();
+        // a search on the All tab goes through every account
+        let only = self.only_account().filter(|_| net.is_some() || !self.looking_for());
         let filter = self.search.as_deref().unwrap_or(&self.filter).to_lowercase();
         let pass = |i: usize| {
             let c = &self.chats[i];
-            net.is_none_or(|n| c.net == n) && only.is_none_or(|a| c.account == a) && (filter.is_empty() || c.title.to_lowercase().contains(&filter))
+            !c.guest && net.is_none_or(|n| c.net == n) && only.is_none_or(|a| c.account == a) && (filter.is_empty() || c.title.to_lowercase().contains(&filter))
         };
         // a search looks through topics and threads too, flat
         if !filter.is_empty() {
@@ -838,7 +853,7 @@ impl App {
     /// Where the channels section starts in the list (its header goes
     /// there): the first row whose top chat is a channel.
     fn channels_start(&self, visible: &[usize]) -> Option<usize> {
-        if !self.filter.is_empty() || self.search.is_some() {
+        if self.looking_for() {
             return None;
         }
         visible.iter().position(|&ci| {
@@ -928,6 +943,11 @@ impl App {
     }
 
     fn current(&self) -> Option<usize> {
+        if self.focus != Focus::List
+            && let Some((a, id)) = &self.opened
+        {
+            return self.find_chat(a, id);
+        }
         self.visible().get(self.sel).copied()
     }
 
@@ -1672,10 +1692,12 @@ impl App {
         self.custom_emoji.retain(|(a, _), _| !gone(a));
         self.stickers.retain(|a, _| !gone(a));
         for c in self.chats.iter_mut().filter(|c| gone(&c.account)) {
-            c.messages.clear();
+            c.unload();
             c.context.clear();
-            c.history = History::Unloaded;
             c.photo = None;
+        }
+        if self.looking_for() {
+            self.look_forget(account);
         }
     }
 
@@ -1716,6 +1738,9 @@ impl App {
             }
             return;
         };
+        if self.on_answer(&id, &body) {
+            return;
+        }
         let s = |k: &str| body[k].as_str().map(str::to_string);
         match body["ev"].as_str() {
             Some("error") => self.login_error(&id, s("text").unwrap_or_default()),
@@ -2226,14 +2251,21 @@ impl App {
 
     /// The chat list: yt's list keys.
     fn list_key(&mut self, k: Key) {
-        let n = self.visible().len();
+        let n = self.rows_len();
         let page = self.page_size();
         match k {
             Key::Char('q') => self.quit = true,
             Key::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
+                self.look_again();
                 self.sel = usize::MAX;
                 self.pick(0);
+            }
+            Key::Enter | Key::Char('l' | 'i') | Key::Right if self.picked_hit().is_some() => {
+                self.open_picked();
+                if k == Key::Char('i') && self.focus == Focus::Chat {
+                    self.focus = Focus::Input;
+                }
             }
             Key::Char('a') => self.screen = Screen::Accounts(0, false),
             Key::Char('A') => self.next_account(),
@@ -2305,6 +2337,7 @@ impl App {
             }
         }
         match k {
+            Key::Esc if self.msel.is_some() && self.in_part() => self.focus = Focus::List,
             Key::Esc if self.msel.is_some() => {
                 self.msel = None;
                 self.find = None;
@@ -2332,6 +2365,7 @@ impl App {
                 self.msel = None;
                 self.scroll_up(half);
             }
+            Key::PageDown | Key::CtrlD if self.scroll == 0 && self.in_part() => self.load_newer(),
             Key::PageDown | Key::CtrlD => {
                 self.msel = None;
                 self.scroll = self.scroll.saturating_sub(half);
@@ -2340,6 +2374,8 @@ impl App {
                 self.msel = None;
                 self.scroll_up(usize::MAX / 4);
             }
+            Key::End if self.in_part() => self.leave_part(),
+            Key::Char('J') => self.join(),
             Key::End => {
                 self.msel = None;
                 self.scroll = 0;
@@ -2395,6 +2431,10 @@ impl App {
             }
             (Some(i), true) => Some(i - 1),
             (Some(i), false) if i + 1 < msgs.len() => Some(i + 1),
+            (Some(i), false) if self.chats[c].part.is_some() => {
+                self.load_newer();
+                Some(i)
+            }
             (Some(_), false) => None,
         };
         self.msel = next.map(|i| self.chats[c].messages[i].id.clone());
@@ -2854,7 +2894,8 @@ impl App {
         }
     }
 
-    /// Typing a `/` search: the list narrows as you type.
+    /// Typing a `/` search: the list narrows as you type, and what the
+    /// networks find follows.
     fn search_key(&mut self, k: Key) {
         let Some(q) = &mut self.search else { return };
         match k {
@@ -2862,9 +2903,17 @@ impl App {
                 self.search = None;
                 self.filter.clear();
             }
+            // a row was chosen with ↑↓: that one
+            Key::Enter if self.look.moved => {
+                self.filter = self.search.take().unwrap_or_default();
+                self.open_picked();
+                return;
+            }
             Key::Enter => {
+                self.look_more();
                 self.filter = self.search.take().unwrap_or_default();
                 self.focus = Focus::List;
+                return;
             }
             Key::Backspace => {
                 q.pop();
@@ -2874,14 +2923,18 @@ impl App {
             Key::Paste(p) => q.push_str(&p.replace('\n', " ")),
             Key::Up | Key::Down => {
                 // move in the narrowed list without leaving the search
-                self.filter = q.clone();
-                let n = self.visible().len();
-                let i = if k == Key::Up { self.sel.saturating_sub(1) } else { (self.sel + 1).min(n.saturating_sub(1)) };
-                self.pick(i);
+                let n = self.rows_len();
+                self.look.moved = true;
+                self.pick(if k == Key::Up { self.sel.saturating_sub(1) } else { (self.sel + 1).min(n.saturating_sub(1)) });
+                return;
+            }
+            Key::Tab => {
+                self.next_heading();
                 return;
             }
             _ => return,
         }
+        self.look_again();
         self.sel = usize::MAX;
         self.pick(0);
     }
@@ -2892,7 +2945,7 @@ impl App {
             Mouse::WheelUp | Mouse::WheelDown => {
                 let up = m == Mouse::WheelUp;
                 if on_list {
-                    let n = self.visible().len();
+                    let n = self.rows_len();
                     self.pick(if up { self.sel.saturating_sub(1) } else { (self.sel + 1).min(n.saturating_sub(1)) });
                 } else {
                     // the wheel moves the history itself: a picked message
@@ -2900,6 +2953,8 @@ impl App {
                     self.msel = None;
                     if up {
                         self.scroll_up(3);
+                    } else if self.scroll == 0 && self.in_part() {
+                        self.load_newer();
                     } else {
                         self.scroll = self.scroll.saturating_sub(3);
                     }
@@ -2915,7 +2970,7 @@ impl App {
                     if let Some(&(_, slot)) = self.hits.rows.iter().find(|&&(row, _)| y == row || y == row + 1) {
                         // a click selects; a click on the selected one opens it
                         if slot == self.sel {
-                            self.open_chat();
+                            self.open_picked();
                         } else {
                             self.pick(slot);
                         }
@@ -2956,6 +3011,7 @@ impl App {
     /// its line comes back and the old one waits (it could be sent to the
     /// wrong chat otherwise). What was picked in the old chat is let go.
     fn follow_chat(&mut self) {
+        self.close_opened();
         let now = self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone()));
         if now == self.writing_in {
             return;
@@ -3000,6 +3056,9 @@ impl App {
 
     fn switch_tab(&mut self, tab: usize) {
         self.tab = tab;
+        if self.looking_for() {
+            self.look_again();
+        }
         self.sel = usize::MAX;
         self.pick(0);
     }
@@ -4004,6 +4063,7 @@ impl App {
             self.scroll = 0;
         }
         self.sel = i;
+        self.look.wanted = None;
         if let Some(c) = self.current()
             && self.chats[c].history == History::Unloaded
         {
@@ -4051,6 +4111,13 @@ impl App {
         if self.chats[c].forum {
             return;
         }
+        if self.chats[c].part.is_some() {
+            match self.chats[c].messages.first().map(|m| m.id.clone()) {
+                Some(first) if older => return self.ask_part(c, "before", first),
+                // the newest again
+                _ => self.chats[c].unload(),
+            }
+        }
         let chat = &mut self.chats[c];
         let before = if older { chat.messages.first().map(|m| m.id.clone()) } else { None };
         if let Some(h) = self.helpers.get_mut(&chat.account) {
@@ -4080,6 +4147,10 @@ impl App {
     /// Back at the chat: its messages are read, and where the new ones start
     /// is kept.
     fn read_chat(&mut self) {
+        // an older part of it says nothing of the new ones
+        if self.in_part() {
+            return;
+        }
         if let Some(c) = self.current()
             && self.chats[c].unread > 0
         {
@@ -4093,7 +4164,7 @@ impl App {
     /// New messages in the open chat are read as they come, when they are
     /// looked at: the window has the keyboard and isn't scrolled up.
     fn read_open(&mut self) {
-        if self.focused && self.focus != Focus::List && self.scroll == 0 && matches!(self.screen, Screen::Chats) {
+        if self.focused && self.focus != Focus::List && self.scroll == 0 && matches!(self.screen, Screen::Chats) && !self.in_part() {
             self.mark_read();
         }
     }
@@ -4141,19 +4212,18 @@ impl App {
     fn resort(&mut self) {
         let picked = match self.unsorted.take() {
             Some(before) => before,
-            None => self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone())),
+            None => self.row(),
         };
         // a chat with a call going on is as new as it gets
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let live: HashSet<(String, String)> = self.chats.iter().filter(|c| self.call_is_on(c)).map(|c| (c.account.clone(), c.id.clone())).collect();
         self.chats.sort_by_key(|c| std::cmp::Reverse(if live.contains(&(c.account.clone(), c.id.clone())) { c.order.max(now) } else { c.order }));
-        if let Some((a, id)) = picked
-            && let Some(ci) = self.find_chat(&a, &id)
-        {
-            self.sel = self.visible().iter().position(|&v| v == ci).unwrap_or(0);
-        } else if self.current().is_none() && !self.visible().is_empty() {
+        let was = picked.is_some();
+        if !self.back_to(picked) && (was || self.row().is_none()) && self.rows_len() > 0 {
             self.sel = 0;
-            self.scroll = 0;
+            if !was {
+                self.scroll = 0;
+            }
         }
         // load the selected chat's messages if nobody asked yet
         if let Some(c) = self.current()
@@ -4176,7 +4246,7 @@ impl App {
     fn on_chat(&mut self, account: &str, body: &Value) {
         let Some(id) = body["id"].as_str() else { return };
         if self.unsorted.is_none() {
-            self.unsorted = Some(self.current().map(|c| (self.chats[c].account.clone(), self.chats[c].id.clone())));
+            self.unsorted = Some(self.row());
         }
         let Some(net) = self.accounts.iter().find(|a| a.id == account).map(|a| a.net) else { return };
         if body["gone"] == true {
@@ -4191,26 +4261,7 @@ impl App {
         let ci = match self.find_chat(account, id) {
             Some(ci) => ci,
             None => {
-                self.chats.push(Chat {
-                    account: account.into(),
-                    id: id.into(),
-                    net,
-                    title: String::new(),
-                    unread: 0,
-                    order: 0,
-                    last: None,
-                    photo: None,
-                    context: HashMap::new(),
-                    info: None,
-                    messages: Vec::new(),
-                    history: History::Unloaded,
-                    asked_at: 0,
-                    parent: None,
-                    forum: false,
-                    threads: false,
-                    channel: false,
-                    voice: false,
-                });
+                self.chats.push(Chat::new(account, id, net));
                 self.chats.len() - 1
             }
         };
@@ -4225,19 +4276,34 @@ impl App {
         c.threads = body["threads"].as_bool().unwrap_or(false);
         c.channel = body["channel"].as_bool().unwrap_or(false);
         c.voice = body["voice"].as_bool().unwrap_or(false);
+        c.guest = false;
     }
 
     fn on_message(&mut self, account: &str, body: &Value) {
         let Some(ci) = body["chat"].as_str().and_then(|c| self.find_chat(account, c)) else { return };
         let m = msg_from(body);
-        if let (Some(md), Some(path)) = (&m.media, body["media"]["path"].as_str()) {
-            self.files.insert((account.to_string(), md.file.clone()), path.to_string());
-        }
+        self.keep_path(account, body, &m);
         if body["context"].as_bool() == Some(true) {
             self.chats[ci].context.insert(m.id.clone(), m);
             return;
         }
-        self.chats[ci].put(m, body["replaces"].as_str());
+        let c = &mut self.chats[ci];
+        if c.part.is_some() && !c.messages.iter().any(|x| x.id == m.id) {
+            // a new one doesn't come after an older part of the chat; ours
+            // takes us to the end, where it is
+            if m.mine && self.current() == Some(ci) {
+                self.leave_part();
+            }
+            return;
+        }
+        c.put(m, body["replaces"].as_str());
+    }
+
+    /// Where a message's picture is, when it is on disk already.
+    fn keep_path(&mut self, account: &str, body: &Value, m: &Message) {
+        if let (Some(md), Some(path)) = (&m.media, body["media"]["path"].as_str()) {
+            self.files.insert((account.to_string(), md.file.clone()), path.to_string());
+        }
     }
 
     fn on_history_done(&mut self, account: &str, body: &Value) {
@@ -4248,6 +4314,9 @@ impl App {
         }
         let Some(ci) = body["chat"].as_str().and_then(|c| self.find_chat(account, c)) else { return };
         let c = &mut self.chats[ci];
+        if c.part.is_some() {
+            return;
+        }
         // another window's request: its messages came here too
         if c.history != History::Loading {
             if c.history == History::Unloaded {
@@ -4258,6 +4327,11 @@ impl App {
         }
         let older = c.asked_at > 0;
         c.history = if older && c.messages.len() == c.asked_at { History::Complete } else { History::Loaded };
+        self.after_history(ci);
+    }
+
+    /// More of a chat is here: on with what waited for it.
+    fn after_history(&mut self, ci: usize) {
         self.continue_jump(ci);
         if self.find.as_ref().is_some_and(|f| f.looking.is_some()) && self.current() == Some(ci) {
             self.find_next(true);
@@ -5199,7 +5273,7 @@ impl App {
         // selected one is always on screen
         let visible = self.visible();
         // a `/` search takes the list's first row
-        let list_top = if self.search.is_some() || !self.filter.is_empty() {
+        let list_top = if self.looking_for() {
             let (q, cursor) = match &self.search {
                 Some(q) => (q.as_str(), "\x1b[7m \x1b[27m"),
                 None => (self.filter.as_str(), ""),
@@ -5211,12 +5285,14 @@ impl App {
         };
         // pages of two-row chats; the "channels" header takes two rows too
         let split = self.channels_start(&visible);
+        let headings = self.headings(&visible);
+        let total = self.rows_len();
         let room = body.end.saturating_sub(list_top).max(2);
         let first = {
-            let target = self.sel.min(visible.len().saturating_sub(1));
+            let target = self.sel.min(total.saturating_sub(1));
             let (mut page, mut used) = (0, 0);
             for slot in 0..=target {
-                let cost = 2 + if split == Some(slot) { 2 } else { 0 };
+                let cost = 2 + if split == Some(slot) || headings.contains_key(&slot) { 2 } else { 0 };
                 if used + cost > room && slot > page {
                     page = slot;
                     used = 0;
@@ -5226,7 +5302,7 @@ impl App {
             page
         };
         let mut next_row = list_top;
-        if visible.is_empty() && !solo {
+        if total == 0 && !solo {
             let msg = if self.accounts.is_empty() {
                 "no accounts yet — press a"
             } else if self.accounts.iter().any(|a| a.state == State::Ready) {
@@ -5234,7 +5310,11 @@ impl App {
             } else {
                 "connecting…"
             };
-            let msg = if self.chats.is_empty() { msg } else { "no chats match" };
+            let msg = match (self.chats.is_empty(), self.look_busy()) {
+                (true, _) => msg,
+                (_, true) => "searching…",
+                _ => "nothing found",
+            };
             let _ = write!(out, "\x1b[{};3H{DIM}{msg}\x1b[0m", list_top);
         }
         // each chat's picture, two rows tall, after the selection mark
@@ -5242,12 +5322,13 @@ impl App {
         let mut faces: Vec<(String, Option<String>, String, usize)> = Vec::new();
         let mut dots: Vec<(usize, &str)> = Vec::new();
         let mut want_previews: HashMap<String, Vec<String>> = HashMap::new();
-        for (slot, &ci) in visible.iter().enumerate().skip(first).take(if solo { 0 } else { visible.len() }) {
-            if split == Some(slot) {
+        for slot in first..if solo { first } else { total } {
+            let heading = headings.get(&slot).map(|h| format!(" {h} "));
+            if split == Some(slot) || heading.is_some() {
                 if next_row + 4 > body.end {
                     break;
                 }
-                let label = if self.config.channels_first { " chats " } else { " channels " };
+                let label = heading.as_deref().unwrap_or(if self.config.channels_first { " chats " } else { " channels " });
                 let line = "─".repeat(list_w.saturating_sub(label.len() + 3));
                 let _ = write!(out, "\x1b[{next_row};1H{DIM} ─{label}{line}\x1b[0m");
                 next_row += 2;
@@ -5258,8 +5339,14 @@ impl App {
             let row = next_row;
             next_row += 2;
             self.hits.rows.push((row, slot));
+            let Some(&ci) = visible.get(slot) else {
+                if let Some((account, photo, title)) = self.draw_hit(out, slot - visible.len(), &visible, row, list_w, aw) {
+                    faces.push((account, photo, title, row));
+                }
+                continue;
+            };
             // ▸/▾ a chat with topics or threads, ↳ one of them under it
-            let flat = !self.filter.is_empty() || self.search.is_some();
+            let flat = self.looking_for();
             let depth = if flat { 0 } else { self.depth(ci) };
             let mark = if self.chats[ci].forum || self.has_kids(ci) {
                 if self.expanded.contains(&(self.chats[ci].account.clone(), self.chats[ci].id.clone())) { "▾ " } else { "▸ " }
@@ -5356,6 +5443,9 @@ impl App {
             Some(c) if self.chats[c].forum => self.last_shown.as_ref().and_then(|(a, id)| self.find_chat(a, id)).or(Some(c)),
             other => other,
         };
+        if shown.is_none() {
+            self.draw_found(out, hist_x, cols.saturating_sub(hist_x + 1), body.start, body.end);
+        }
         if let Some(c) = shown
             && !self.chats[c].forum
         {
@@ -5372,6 +5462,12 @@ impl App {
                     format!("{who}: {}", m.text.replace('\n', " "))
                 });
                 extra.push(format!("{ACCENT}↳ answer\x1b[39m {DIM}{}\x1b[0m", fit(&said, hist_w.saturating_sub(12)).trim_end()));
+            }
+            if self.focus != Focus::List && self.chats[ci].part.is_some() {
+                extra.push(format!("{DIM}{}\x1b[0m", fit("an older part of the chat: ↓ goes on, end the newest", hist_w).trim_end()));
+            }
+            if self.chats[ci].guest && self.chats[ci].net == Net::Telegram && self.chats[ci].id.starts_with('-') {
+                extra.push(format!("{ACCENT}J joins\x1b[39m {DIM}{}\x1b[0m", fit("(it is not among your chats)", hist_w.saturating_sub(9)).trim_end()));
             }
             if let Some(d) = self.doing(&self.chats[ci].account, &self.chats[ci].id) {
                 extra.push(format!("{ACCENT}{d}\x1b[0m"));
@@ -5583,8 +5679,14 @@ impl App {
         }
 
         // bottom line: state left, keys right
+        let search_hints = match (self.look.moved, self.look_offer()) {
+            (true, _) => "↑↓ move  tab next kind  enter open  esc clear".to_string(),
+            (_, Some(more)) => format!("type to search  ↑↓ move  tab next kind  enter {more}  esc clear"),
+            _ => "type to search  ↑↓ move  tab next kind  enter keep  esc clear".into(),
+        };
         let hints = match (self.focus, self.search.is_some()) {
-            (_, true) => "type to search  ↑↓ move  enter keep  esc clear",
+            (_, true) => search_hints.as_str(),
+            (Focus::List, _) if self.looking_for() => "enter open  ↑↓ move  / change the words  1-4 tabs  esc clear",
             (Focus::List, _) => "enter open  / search  1-4 tabs  r reload  z size  a accounts  ? keys  q quit",
             (Focus::Chat, _) if self.find.as_ref().is_some_and(|f| f.typing) => "type to search this chat  ↑↓ older / newer  enter keep  esc close",
             (Focus::Chat, _) if self.find.is_some() => "n older  N newer  r answer  y copy  L open link  / search again  esc close",
@@ -5596,6 +5698,7 @@ impl App {
         let left = match self.focus {
             Focus::Input => "writing".to_string(),
             Focus::Chat => self.current().map_or(String::new(), |c| self.full_title(c)),
+            Focus::List if self.looking_for() => self.look_state(total),
             Focus::List => format!("{} chats", visible.len()),
         };
         // a question waiting for its answer gets the whole line
@@ -5860,7 +5963,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("↑↓, j k", "move"),
             ("g / G", "first / last chat"),
             ("ctrl-u / ctrl-d", "half a page up / down"),
-            ("/", "search chats (esc clears)"),
+            ("/", "search: your chats at once, then people, @names, numbers, bots, groups, channels, messages and files on the networks"),
+            ("tab, enter", "in a search: the next kind; enter also looks through Discord's messages and for who has a number"),
             ("1-4, tab", "tabs: All, Telegram, WhatsApp, Discord"),
             ("r", "reload the chat's messages"),
             ("a", "accounts: add, log in, log out"),
@@ -5888,6 +5992,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("e", "react to the picked message (or the newest): ←→ enter, 1-9"),
             ("+", "👍 on the picked message; again takes it back"),
             ("/", "search this chat: ↑↓ or n / N older and newer (older messages load)"),
+            ("J", "join the Telegram group or channel found with /"),
             ("u", "go to the first of the messages that were new"),
             ("y", "copy the picked message (or the newest)"),
             ("L", "open the message's link; several: pick one"),
@@ -6302,6 +6407,7 @@ fn main() -> io::Result<()> {
         let left = |since: Instant, after: Duration| after.saturating_sub(since.elapsed());
         let due = [
             app.animating.then(|| left(last_frame, frame)),
+            app.look.due.map(|t| t.saturating_duration_since(Instant::now())),
             app.status.as_ref().filter(|_| status_shown).map(|s| left(s.1, STATUS_TIME)),
             app.actions.values().flatten().map(|a| left(a.3, ACTION_TIME)).min(),
             app.call.as_ref().filter(|c| c.since.is_some()).map(|_| left(last_frame, Duration::from_secs(1))),
@@ -6320,6 +6426,7 @@ fn main() -> io::Result<()> {
             dirty = true;
         }
         app.settle();
+        app.look_now();
         if dirty {
             app.follow_chat();
             app.read_open();
@@ -6387,12 +6494,12 @@ mod tests {
         assert_eq!(latin('ä'), 'ä');
     }
 
-    fn account(id: &str, net: Net) -> Account {
+    pub fn account(id: &str, net: Net) -> Account {
         Account { id: id.into(), net, name: "Me".into(), user: "1".into(), saved: true, state: State::Ready }
     }
 
     /// A window with these accounts, no terminal, and the hub's end of its line.
-    fn window(accounts: Vec<Account>) -> (App, std::os::unix::net::UnixStream) {
+    pub fn window(accounts: Vec<Account>) -> (App, std::os::unix::net::UnixStream) {
         let (hub, other) = hub::Hub::stand_in();
         let (tx, _) = channel();
         let mut app = App::new(accounts, config::Config::default(), hub, tx, None, (8, 16));
@@ -6408,11 +6515,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (mut app, _hub) = window(vec![account("tg", Net::Telegram)]);
         let say = |app: &mut App, body: Value| app.on_event(Event { account: "tg".into(), body: Some(body) });
-        let mut draw = |app: &mut App| {
+        let draw = |app: &mut App| {
             let mut out = Vec::new();
             app.draw_file(&mut out, "tg", "7", 0, 0, (4, 2), 0, 2)
         };
-        let mut face = |name: &str, red: u8| {
+        let face = |name: &str, red: u8| {
             let p = dir.join(name);
             image::RgbImage::from_pixel(8, 8, image::Rgb([red, 0, 0])).save(&p).unwrap();
             json!({ "ev": "file", "file": "7", "path": p })

@@ -338,6 +338,9 @@ type command struct {
 	Chat    string `json:"chat"`
 	Text    string `json:"text"`
 	Before  string `json:"before"`
+	Around  string `json:"around"`
+	After   string `json:"after"`
+	More    bool   `json:"more"`
 	Limit   int    `json:"limit"`
 	Message string `json:"message"`
 	ReplyTo string `json:"reply_to"`
@@ -421,7 +424,13 @@ func main() {
 		case "logout":
 			a.logout()
 		case "history":
+			if c.Around != "" || c.After != "" {
+				a.cmdNear(c.Chat, c.Around, c.After, c.Limit, c.ID)
+				continue
+			}
 			a.cmdHistory(c.Chat, c.Before, c.Limit, c.ID)
+		case "find":
+			go a.cmdFind(c.Query, c.More, c.ID)
 		case "search":
 			go a.cmdSearch(c.Chat, c.Query, c.Limit, c.ID)
 		case "send":

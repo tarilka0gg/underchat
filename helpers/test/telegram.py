@@ -93,6 +93,22 @@ def main(helper, threads=None):
     assert answers == [("3:cli1", "history_done", None), ("3:cli1", "message", "9"), ("3:cli2", "message", "8"), ("3:cli2", "search_done", None),
                        ("3:cli3", "message", "7"), ("3:cli3", "search_done", None), ("3:cli4", "error", "Chat not found"), ("3:cli5", "sent", "200"),
                        ("3:cli6", "error", "message not sent: NO"), ("3:cli8", "error", "search: no chat x")], answers
+    # find: every part's answer, then one find_done
+    user = lambda i, name, **more: {"@type": "updateUser", "user": {"id": i, "first_name": name, "type": {"@type": "userTypeRegular"}, **more}}
+    place = {"@type": "updateNewChat", "chat": {"id": -100, "title": "News", "type": {"@type": "chatTypeSupergroup", "supergroup_id": 10, "is_channel": True}, "positions": []}}
+    parts = lambda i: [{"@type": "users", "user_ids": [7]}, {"@type": "chats", "chat_ids": [-100]}, {"@type": "error", "message": "nobody"}, {"@type": "chats", "chat_ids": [8, 99]},
+                       {"@type": "foundMessages", "messages": [said(3, "hey")]}, {"@type": "foundMessages", "messages": []}, {"@type": "foundMessages", "messages": []}]
+    names = ["contacts", "chats", "name", "public", "messages", "files", "files2"]
+    # (the stand-in answers whenever it likes: before the question, nothing ends twice)
+    got = run(helper, [user(7, "Ann", phone_number="380445550123"), user(8, "Helper", type={"@type": "userTypeBot"}), chat(8), chat(5),
+                       {"@type": "updateSupergroup", "supergroup": {"id": 10, "member_count": 5, "usernames": {"active_usernames": ["news"]}}}, place]
+              + [{**p, "@extra": f"find:{n}\x1f3:find1"} for n, p in zip(names, parts(0))],
+              [{"cmd": "find", "query": "0445", "id": "3:find2"}, {"cmd": "find", "query": "x", "more": True, "id": "3:find3"}, {"cmd": "find", "query": "no id"},
+               {"cmd": "history", "chat": "5", "around": "9", "id": "3:near"}, {"cmd": "history", "chat": "5", "after": "9", "id": "3:near"}])
+    found = [(e["kind"], e["chat"], e["title"], e["sub"]) for e in got if e["ev"] == "found" and e["for"] == "3:find1"]
+    assert found == [("person", "7", "Ann", "+380445550123"), ("channel", "-100", "News", "@news · 5 members"), ("bot", "8", "Helper", "")], found
+    assert [(e["in"], e["chat_title"]) for e in got if e["ev"] == "message"] == [("messages", "C5")], got
+    assert [e["for"] for e in got if e["ev"] == "find_done"] == ["3:find3"], got
     # commands while the people and chats they look up still arrive
     people = [{"@type": "updateUser", "user": {"id": 100 + i, "first_name": f"User {i}"}} for i in range(3000)]
     both = [u for i, p in enumerate(people) for u in (p, chat(100 + i))]

@@ -310,3 +310,30 @@ has been running.
 
 WhatsApp `media` and its `play` and `anim`, and Discord's, may carry `"path"`
 when the file is on disk already, as Telegram's do.
+
+## v25: the list's search (2026-12-22)
+
+- `{"cmd":"find","id","query","more"?}`: what the network finds with these
+  words. Answers, all with `for`:
+  - `{"ev":"found","kind":"person"|"bot"|"group"|"channel","chat","title",
+    "sub","photo"?}`; `sub` is the line under the name (@name, number,
+    members). A person there is no chat with yet has `"user"` in place of
+    `chat` (Discord): `open_person` makes one.
+  - `message` events with `"in":"messages"|"files"`, `"chat_title"`,
+    `"chat_photo"?` and `"channel"?`: the window may not know the chat.
+  - `{"ev":"find_done","for","note"?}` at the end; a part that fails is left
+    out.
+- The window asks when typing pauses, and with `"more":true` when enter is
+  pressed: only then is a phone number asked of the network (whole, not digit
+  by digit), and are Discord's servers and chats searched (8 and 6 newest, one
+  after another).
+- Telegram: searchContacts, searchChatsOnServer, searchPublicChats,
+  searchPublicChat, searchMessages (all, documents, audio),
+  searchUserByPhoneNumber. WhatsApp: the address book and chat.db;
+  IsOnWhatsApp. Discord: friends and people with a chat;
+  /guilds/<id>/messages/search and /channels/<id>/messages/search.
+- `{"cmd":"open_person","id","user"}` → the `chat` event, then
+  `{"ev":"opened","for","chat"}`.
+- `history` with `"around":"<message>"` (half older, half newer) or
+  `"after":"<message>"`: a part of a chat around a found message. Always with
+  an id, so that other windows' histories get no holes.

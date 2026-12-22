@@ -177,6 +177,8 @@ static void *td_loop(void *arg) {
             on_auth_state(st);
         } else if (tg_td_answer(t, o, extra)) {
             /* a script's own request */
+        } else if (tg_find_answer(t, o, extra)) {
+            /* a part of a find */
         } else if (!strcmp(t, "error") && uc_str(o, "message") && strstr(uc_str(o, "message"), "Can't lock file")) {
             /* the session is open in another program: waiting won't help */
             uc_error("this Telegram account is open in another chat window; close that one first");
@@ -298,9 +300,14 @@ int main(int argc, char **argv) {
         } else if (!strcmp(cmd, "history") && uc_str(c, "chat")) {
             const char *before = uc_str(c, "before");
             int limit = (int)yyjson_get_int(yyjson_obj_get(c, "limit"));
-            tg_cmd_history(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), before ? strtoll(before, NULL, 10) : 0, limit, uc_str(c, "id"));
+            const char *near = uc_str(c, "around") ? uc_str(c, "around") : uc_str(c, "after");
+            if (near)
+                tg_cmd_history_near(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), strtoll(near, NULL, 10), !uc_str(c, "around"), limit, uc_str(c, "id"));
+            else tg_cmd_history(strtoll(uc_str(c, "chat"), NULL, 10), topic_of(uc_str(c, "chat")), before ? strtoll(before, NULL, 10) : 0, limit, uc_str(c, "id"));
         } else if (!strcmp(cmd, "td")) {
             tg_cmd_td(yyjson_obj_get(c, "request"), uc_str(c, "id"));
+        } else if (!strcmp(cmd, "find") && uc_str(c, "query")) {
+            tg_cmd_find(uc_str(c, "query"), yyjson_get_bool(yyjson_obj_get(c, "more")), uc_str(c, "id"));
         } else if (!strcmp(cmd, "search") && uc_str(c, "query")) {
             tg_cmd_search(uc_str(c, "chat"), uc_str(c, "query"), (int)yyjson_get_int(yyjson_obj_get(c, "limit")), uc_str(c, "id"));
         } else if (!strcmp(cmd, "topics") && uc_str(c, "chat")) {

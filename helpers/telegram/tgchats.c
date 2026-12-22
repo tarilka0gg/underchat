@@ -38,6 +38,11 @@ typedef struct {
     int64_t read_out;  /* our messages up to this id are read by the others */
 } chat_t;
 
+/* groups and channels by supergroup id, for what `find` says of them */
+typedef struct { int64_t id, members; char *username; } sgroup_t;
+static sgroup_t *sgroups;
+static size_t nsgroups, capsgroups;
+
 /* supergroups that are forums (updateSupergroup comes before the chat) */
 static int64_t *forums;
 static size_t nforums;
@@ -49,6 +54,8 @@ typedef struct {
     bool asked_full;   /* getUserFullInfo sent for a public photo */
     char *username;    /* @username without the @; NULL = none */
     char *placeholder; /* an inline bot's hint ("Search Images"); NULL = not one */
+    char *phone;       /* digits; NULL = not known to us */
+    bool bot;
 } user_t;
 
 static chat_t *chats;
@@ -127,8 +134,15 @@ static void user_set(yyjson_val *u) {
     const char *ph = NULL;
     if (uc_str(ty, "@type") && !strcmp(uc_str(ty, "@type"), "userTypeBot") && yyjson_get_bool(yyjson_obj_get(ty, "is_inline")))
         ph = uc_str(ty, "inline_query_placeholder") ? uc_str(ty, "inline_query_placeholder") : "";
+    bool bot = uc_str(ty, "@type") && !strcmp(uc_str(ty, "@type"), "userTypeBot");
+    const char *phone = uc_str(u, "phone_number");
+    if (phone && !*phone) phone = NULL;
     user_t *have = user_find(id);
-    if (have) { set_str(&have->name, name); have->photo = photo; set_str(&have->username, un); set_str(&have->placeholder, ph); return; }
+    if (have) {
+        set_str(&have->name, name); have->photo = photo; set_str(&have->username, un); set_str(&have->placeholder, ph);
+        set_str(&have->phone, phone); have->bot = bot;
+        return;
+    }
     if (nusers == capusers) {
         capusers = capusers ? capusers * 2 : 1024;
         users = realloc(users, capusers * sizeof *users);
@@ -139,6 +153,8 @@ static void user_set(yyjson_val *u) {
     users[nusers].asked_full = false;
     users[nusers].username = un ? strdup(un) : NULL;
     users[nusers].placeholder = ph ? strdup(ph) : NULL;
+    users[nusers].phone = phone ? strdup(phone) : NULL;
+    users[nusers].bot = bot;
     nusers++;
 }
 
@@ -1124,6 +1140,8 @@ static int32_t msg_topic(yyjson_val *msg) {
 
 /* the `for` of the messages being emitted (TDLib's thread only) */
 static const char *answering;
+/* the message is one `find` came upon: "messages" or "files" */
+static const char *finding;
 
 static void emit_message_as(yyjson_val *msg, const char *replaces, bool context) {
     char text[16384], id[32], chat[48];
@@ -1142,6 +1160,14 @@ static void emit_message_as(yyjson_val *msg, const char *replaces, bool context)
     yyjson_mut_obj_add_strcpy(d, o, "id", id);
     if (replaces) yyjson_mut_obj_add_strcpy(d, o, "replaces", replaces);
     if (answering) yyjson_mut_obj_add_strcpy(d, o, "for", answering);
+    if (finding) {
+        /* the window may not have the chat (archived, or only seen now) */
+        chat_t *fc = chat_get(cid, false);
+        yyjson_mut_obj_add_str(d, o, "in", finding);
+        if (fc && fc->title) yyjson_mut_obj_add_strcpy(d, o, "chat_title", fc->title);
+        if (fc) add_photo(d, o, "chat_photo", fc->photo);
+        if (fc && fc->channel) yyjson_mut_obj_add_bool(d, o, "channel", true);
+    }
     yyjson_mut_obj_add_strcpy(d, o, "from", sender(msg));
     yyjson_mut_obj_add_bool(d, o, "mine", yyjson_get_bool(yyjson_obj_get(msg, "is_outgoing")));
     if (yyjson_get_bool(yyjson_obj_get(msg, "is_outgoing"))) {
@@ -1243,20 +1269,26 @@ static void id_json(char *out, size_t cap, const char *id) {
     snprintf(out, cap, "\\u001f%s", id);
 }
 
-static void request_history(int64_t chat, int32_t topic, int64_t from, int left, const char *id) {
+/* offset: below 0, that many of the messages are newer than `from`; more:
+ * how many still to ask for when these don't do (0 = this once) */
+static void request_history_at(int64_t chat, int32_t topic, int64_t from, int offset, int limit, int more, const char *id) {
     char req[420], tail[80];
     id_json(tail, sizeof tail, id);
     if (topic)
         snprintf(req, sizeof req,
                  "{\"@type\":\"getForumTopicHistory\",\"chat_id\":%" PRId64 ",\"forum_topic_id\":%d,\"from_message_id\":%" PRId64
-                 ",\"offset\":0,\"limit\":%d,\"@extra\":\"hist:%" PRId64 ":%d:%d%s\"}",
-                 chat, topic, from, left > 100 ? 100 : left, chat, left, topic, tail);
+                 ",\"offset\":%d,\"limit\":%d,\"@extra\":\"hist:%" PRId64 ":%d:%d%s\"}",
+                 chat, topic, from, offset, limit, chat, more, topic, tail);
     else
         snprintf(req, sizeof req,
                  "{\"@type\":\"getChatHistory\",\"chat_id\":%" PRId64 ",\"from_message_id\":%" PRId64
-                 ",\"offset\":0,\"limit\":%d,\"only_local\":false,\"@extra\":\"hist:%" PRId64 ":%d:0%s\"}",
-                 chat, from, left > 100 ? 100 : left, chat, left, tail);
+                 ",\"offset\":%d,\"limit\":%d,\"only_local\":false,\"@extra\":\"hist:%" PRId64 ":%d:0%s\"}",
+                 chat, from, offset, limit, chat, more, tail);
     td_send(tg_client, req);
+}
+
+static void request_history(int64_t chat, int32_t topic, int64_t from, int left, const char *id) {
+    request_history_at(chat, topic, from, 0, left > 100 ? 100 : left, left, id);
 }
 
 static void on_history(yyjson_val *o, const char *extra) {
@@ -1362,6 +1394,160 @@ void tg_cmd_search(const char *uichat, const char *query, int limit, const char 
         return;
     }
     request_search(chat, t ? (int32_t)strtol(t + 1, NULL, 10) : 0, query, chat ? "0" : "", limit > 0 ? limit : 50, id);
+}
+
+/* ---- find: people, bots, groups, channels, messages and files by words ----
+ * Several requests at once, @extra "find:<what>\x1f<id>"; the last answer
+ * (or error) of them ends it. Under tg_lock. */
+static struct { char id[64]; int left; } finds[8];
+static unsigned finds_next;
+
+static void find_sent(const char *id) {
+    for (int i = 0; i < 8; i++)
+        if (!strcmp(finds[i].id, id)) finds[i].left++;
+}
+
+static void find_answered(const char *id) {
+    for (int i = 0; i < 8; i++)
+        if (*finds[i].id && !strcmp(finds[i].id, id) && --finds[i].left == 0) {
+            uc_emit("find_done", "for", id, NULL);
+            *finds[i].id = 0;
+        }
+}
+
+static void find_ask(const char *what, const char *type, const char *query, int limit, const char *filter, const char *id) {
+    char extra[100];
+    snprintf(extra, sizeof extra, "find:%s%c%.60s", what, ID_SEP, id);
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, o);
+    yyjson_mut_obj_add_str(d, o, "@type", type);
+    yyjson_mut_obj_add_str(d, o, "@extra", extra);
+    yyjson_mut_obj_add_str(d, o, !strcmp(type, "searchPublicChat") ? "username" : !strcmp(type, "searchUserByPhoneNumber") ? "phone_number" : "query", query);
+    if (limit) yyjson_mut_obj_add_int(d, o, "limit", limit);
+    if (!strcmp(type, "searchMessages")) yyjson_mut_obj_add_str(d, o, "offset", "");
+    if (filter) {
+        yyjson_mut_val *f = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_str(d, f, "@type", filter);
+        yyjson_mut_obj_add_val(d, o, "filter", f);
+    }
+    char *s = yyjson_mut_write(d, 0, NULL);
+    if (s) {
+        find_sent(id);
+        td_send(tg_client, s);
+    }
+    free(s);
+    yyjson_mut_doc_free(d);
+}
+
+static void found(const char *id, const char *kind, int64_t chat, const char *title, const char *username, const char *phone, int64_t members, int64_t photo) {
+    char cid[32], sub[200] = "";
+    snprintf(cid, sizeof cid, "%" PRId64, chat);
+    if (username && *username) snprintf(sub, sizeof sub, "@%s", username);
+    if (phone) snprintf(sub + strlen(sub), sizeof sub - strlen(sub), "%s+%s", *sub ? " · " : "", phone);
+    if (members > 0) snprintf(sub + strlen(sub), sizeof sub - strlen(sub), "%s%" PRId64 " members", *sub ? " · " : "", members);
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, o);
+    yyjson_mut_obj_add_str(d, o, "ev", "found");
+    yyjson_mut_obj_add_strcpy(d, o, "for", id);
+    yyjson_mut_obj_add_str(d, o, "kind", kind);
+    yyjson_mut_obj_add_strcpy(d, o, "chat", cid);
+    yyjson_mut_obj_add_strcpy(d, o, "title", title ? title : "");
+    yyjson_mut_obj_add_strcpy(d, o, "sub", sub);
+    add_photo(d, o, "photo", photo);
+    uc_emit_doc(d);
+}
+
+static void found_user(const char *id, int64_t uid) {
+    user_t *u = user_find(uid);
+    if (!u || !u->name || !*u->name) return; /* (a deleted account has no name) */
+    if (!chat_get(uid, false)) {
+        /* so that its messages can be asked for; only here, nobody hears of it */
+        char req[160];
+        snprintf(req, sizeof req, "{\"@type\":\"createPrivateChat\",\"user_id\":%" PRId64 ",\"force\":true,\"@extra\":\"quiet\"}", uid);
+        td_send(tg_client, req);
+    }
+    found(id, u->bot ? "bot" : "person", uid, u->name, u->username, u->phone, 0, u->photo);
+}
+
+static void found_chat(const char *id, int64_t cid) {
+    chat_t *c = chat_get(cid, false);
+    if (!c || !c->title) return;
+    if (c->kind == 'u' && c->id == c->kind_id) {
+        found_user(id, c->kind_id);
+        return;
+    }
+    sgroup_t *g = NULL;
+    for (size_t i = 0; c->kind == 's' && i < nsgroups; i++)
+        if (sgroups[i].id == c->kind_id) g = &sgroups[i];
+    found(id, c->channel ? "channel" : c->kind == 'u' ? "person" : "group", cid, c->title, g ? g->username : NULL, NULL, g ? g->members : 0, c->photo);
+}
+
+bool tg_find_answer(const char *type, yyjson_val *o, const char *extra) {
+    const char *id = tg_extra_id(extra);
+    if (!id || strncmp(extra, "find:", 5)) return false;
+    size_t i, n;
+    yyjson_val *x;
+    tg_lock();
+    if (!strcmp(type, "chats")) {
+        yyjson_arr_foreach(yyjson_obj_get(o, "chat_ids"), i, n, x) found_chat(id, int64_of(x));
+    } else if (!strcmp(type, "users")) {
+        yyjson_arr_foreach(yyjson_obj_get(o, "user_ids"), i, n, x) found_user(id, int64_of(x));
+    } else if (!strcmp(type, "chat")) {
+        found_chat(id, int64_of(yyjson_obj_get(o, "id")));
+    } else if (!strcmp(type, "user")) {
+        user_set(o);
+        found_user(id, int64_of(yyjson_obj_get(o, "id")));
+    } else if (!strcmp(type, "foundMessages")) {
+        answering = id;
+        finding = !strncmp(extra + 5, "files", 5) ? "files" : "messages";
+        yyjson_arr_foreach(yyjson_obj_get(o, "messages"), i, n, x)
+            if (!yyjson_is_null(x)) emit_message(x, NULL);
+        answering = finding = NULL;
+    }
+    /* (an error, "nobody has that name" too, only ends that part) */
+    find_answered(id);
+    tg_unlock();
+    return true;
+}
+
+void tg_cmd_find(const char *query, bool more, const char *id) {
+    char digits[32] = "";
+    size_t nd = 0;
+    bool number = true;
+    for (const char *p = query; *p; p++) {
+        if (*p >= '0' && *p <= '9') {
+            if (nd < sizeof digits - 1) digits[nd++] = *p, digits[nd] = 0;
+        } else if (!strchr("+-() .", *p)) number = false;
+    }
+    number = number && nd >= 4;
+    if (!id || !*id || strlen(id) > 60) return;
+    tg_lock();
+    unsigned at = finds_next++ % 8;
+    snprintf(finds[at].id, sizeof finds[at].id, "%s", id);
+    finds[at].left = 1; /* this one, until all are asked */
+    if (more) {
+        /* only on a press of enter: a number is asked of Telegram whole, not
+         * at every digit */
+        if (number && nd >= 7) find_ask("phone", "searchUserByPhoneNumber", digits, 0, NULL, id);
+    } else {
+        for (size_t i = 0, got = 0; number && i < nusers && got < 20; i++)
+            if (users[i].phone && strstr(users[i].phone, digits)) found_user(id, users[i].id), got++;
+        const char *name = *query == '@' ? query + 1 : query;
+        find_ask("contacts", "searchContacts", name, 20, NULL, id);
+        find_ask("chats", "searchChatsOnServer", name, 20, NULL, id);
+        find_ask("public", "searchPublicChats", name, 0, NULL, id);
+        /* the one with just this @name, which the above may leave out */
+        size_t len = strlen(name);
+        if (len >= 4 && len <= 32 && strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == len)
+            find_ask("name", "searchPublicChat", name, 0, NULL, id);
+        find_ask("messages", "searchMessages", query, 40, "searchMessagesFilterEmpty", id);
+        find_ask("files", "searchMessages", query, 20, "searchMessagesFilterDocument", id);
+        find_ask("files2", "searchMessages", query, 10, "searchMessagesFilterAudio", id);
+    }
+    find_answered(id);
+    tg_unlock();
 }
 
 /* ---- sends with an id: the temporary message each became, until the
@@ -1577,6 +1763,19 @@ bool tg_update(const char *t, yyjson_val *o, const char *extra) {
                 if (!f) forums[i] = forums[--nforums];
                 break;
             }
+        sgroup_t *g = NULL;
+        for (size_t i = 0; i < nsgroups; i++)
+            if (sgroups[i].id == sid) g = &sgroups[i];
+        if (!g) {
+            if (nsgroups == capsgroups) {
+                capsgroups = capsgroups ? capsgroups * 2 : 256;
+                sgroups = realloc(sgroups, capsgroups * sizeof *sgroups);
+            }
+            g = &sgroups[nsgroups++];
+            *g = (sgroup_t){.id = sid};
+        }
+        g->members = int64_of(yyjson_obj_get(sg, "member_count"));
+        set_str(&g->username, yyjson_get_str(yyjson_arr_get(yyjson_obj_get(yyjson_obj_get(sg, "usernames"), "active_usernames"), 0)));
         if (f && !known) {
             forums = realloc(forums, (nforums + 1) * sizeof *forums);
             forums[nforums++] = sid;
@@ -1938,6 +2137,14 @@ bool tg_update(const char *t, yyjson_val *o, const char *extra) {
 void tg_cmd_history(int64_t chat, int32_t topic, int64_t before, int limit, const char *id) {
     if (limit <= 0) limit = 50;
     request_history(chat, topic, before, limit, id);
+}
+
+void tg_cmd_history_near(int64_t chat, int32_t topic, int64_t message, bool after, int limit, const char *id) {
+    if (limit <= 0) limit = 50;
+    if (limit > 98) limit = 98;
+    /* after: the ones newer than it; else half newer, half older */
+    if (after) request_history_at(chat, topic, message, -limit, limit + 1, 0, id);
+    else request_history_at(chat, topic, message, -limit / 2, limit, limit, id);
 }
 
 /* A forum's topics: chat events under it, then topics_done. */

@@ -235,7 +235,7 @@ helpful agent, not a wall: a program that runs as you can read your files.
 | `enter`, `l` | open the chat |
 | `i` | open and write |
 | `j` `k`, arrows | move |
-| `/` | search chats |
+| `/` | search: chats, people, @names, numbers, bots, groups, channels, messages, files; `tab` next kind, `enter` more (Discord messages, who has a number) |
 | `1`-`4`, `tab` | tabs |
 | `a` | accounts |
 | `c` | call; answers a ringing call |

@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 
-sent, live = [], []
+sent, live, asked = [], [], []
 
 
 class Discord(socketserver.StreamRequestHandler):
@@ -42,7 +42,14 @@ class Discord(socketserver.StreamRequestHandler):
             time.sleep(0.4 if body["content"] == "text 0" else 0)
             sent.append(body["content"])
             reply = {"id": str(1000 + len(sent)), "channel_id": "5", "content": body["content"], "author": {"id": "1", "username": "me"}}
+        elif "/messages/search?" in path:
+            asked.append(path)
+            found = {"id": "8", "channel_id": path.split("/")[2] if "/channels/" in path else "21", "content": "cats & dogs", "author": {"id": "2", "username": "ann"}}
+            reply = {"total_results": 1, "messages": [[found]] if "content=" in path else []}
+        elif path == "/users/@me/channels":
+            reply = {"id": "6", "type": 1, "recipients": [{"id": body["recipient_id"], "username": "bob"}]}
         elif "/messages?" in path:
+            asked.append(path)
             reply = [{"id": "11", "channel_id": "5", "content": "old", "author": {"id": "2", "username": "ann"}}]
         data = json.dumps(reply).encode()
         self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
@@ -102,8 +109,9 @@ def check(helper, idle):
             for shape in (None, 7, [], {}, {"id": 7, "channel_id": None, "guild_id": [], "user": "x"}):
                 event(name, shape)
         friend = {"id": "2", "username": "ann"}
-        event("READY", {"session_id": "s", "user": {"id": "1", "username": "me"}, "users": [friend],
-                        "private_channels": [{"id": "5", "type": 1, "recipients": [friend], "last_message_id": "9"}], "guilds": []})
+        server = {"id": "20", "name": "Pets", "roles": [], "channels": [{"id": "21", "type": 0, "name": "talk", "last_message_id": "7"}]}
+        event("READY", {"session_id": "s", "user": {"id": "1", "username": "me"}, "users": [friend, {"id": "3", "username": "bob_99", "global_name": "Bob"}, {"id": "4", "username": "bob the stranger"}], "relationships": [{"id": "3", "type": 1}],
+                        "private_channels": [{"id": "5", "type": 1, "recipients": [friend], "last_message_id": "9"}], "guilds": [server]})
         until(lambda: any(e["id"] == "5" for e in got_ev("chat")))
         event("MESSAGE_CREATE", {"id": "10", "channel_id": "5", "content": "ж" * 200000, "author": friend})
         until(lambda: any(len(e["text"]) == 200000 for e in got_ev("message")))
@@ -116,6 +124,26 @@ def check(helper, idle):
         ask(cmd="history", chat="5", limit=1, id="3:a")
         until(lambda: any(e.get("for") == "3:a" for e in got_ev("history_done")))
         assert [e["id"] for e in got_ev("message") if e.get("for") == "3:a"] == ["11"]
+        # people by their names, a chat made with one, messages in every place
+        ask(cmd="find", query="ob", id="3:f")
+        ask(cmd="find", query="@AN", id="3:g")
+        until(lambda: len(got_ev("find_done")) == 2)
+        found = sorted((e["for"], e["title"], e["sub"], e.get("chat"), e.get("user")) for e in got_ev("found"))
+        assert found == [("3:f", "Bob", "@bob_99 · friend", None, "3"), ("3:g", "ann", "@ann", "5", None)], found
+        ask(cmd="open_person", user="3", id="3:o")
+        until(lambda: got_ev("opened"))
+        assert got_ev("opened")[0]["chat"] == "6" and any(e["id"] == "6" for e in got_ev("chat"))
+        asked.clear()
+        ask(cmd="find", query="cats & dogs", more=True, id="3:h")
+        until(lambda: len(got_ev("find_done")) == 3)
+        found = sorted((e["chat"], e["chat_title"], e["in"]) for e in got_ev("message") if e.get("for") == "3:h")
+        assert found == [("21", "#talk · Pets", "messages"), ("5", "ann", "messages")], (found, asked)
+        assert len(asked) == 4 and all("=cats%20%26%20dogs" in a for a in asked), asked
+        asked.clear()
+        ask(cmd="history", chat="5", around="9", id="3:n")
+        ask(cmd="history", chat="5", after="9", id="3:n")
+        until(lambda: len(asked) == 2)
+        assert sorted(a.split("&")[1] for a in asked) == ["after=9", "around=9"], asked
         ask(cmd="send", chat="5", text="with an id", id="3:b")
         until(lambda: got_ev("sent"))
         done = got_ev("sent")[0]

@@ -72,7 +72,8 @@ static void mput(map *m, const char *k, void *v) {
 
 /* ---- state ---- */
 
-typedef struct { char *name, *avatar; } user;
+/* tag: the @username; friend: on the friends list */
+typedef struct { char id[24]; char *name, *avatar, *tag; int friend, bot; } user;
 typedef struct {
     char id[24], owner[24];
     char *name, *icon, *description;
@@ -126,10 +127,13 @@ static user *note_user(yyjson_val *u) {
     user *x = mget(&users, id);
     if (!x) {
         x = calloc(1, sizeof *x);
+        snprintf(x->id, sizeof x->id, "%s", id);
         mput(&users, id, x);
     }
     const char *g = uc_str(u, "global_name"), *n = uc_str(u, "username");
     if ((g && *g) || n) sset(&x->name, (g && *g) ? g : n);
+    if (n) sset(&x->tag, n);
+    if (yyjson_get_bool(get(u, "bot"))) x->bot = 1;
     if (get(u, "avatar")) sset(&x->avatar, uc_str(u, "avatar"));
     return x;
 }
@@ -850,10 +854,12 @@ static void rest_error_for(const char *id, const char *what, long status, buf *b
 
 static void rest_error(const char *what, long status, buf *b) { rest_error_for(NULL, what, status, b); }
 
-static void cmd_history(const char *chat, const char *before, int limit, const char *id) {
+/* side: "before", "after" or "around" message `ref` (NULL: the newest) */
+static void cmd_history(const char *chat, const char *side, const char *ref, int limit, const char *id) {
     char path[200];
     if (limit <= 0 || limit > 100) limit = 50;
-    snprintf(path, sizeof path, "/channels/%s/messages?limit=%d%s%s", chat, limit, before ? "&before=" : "", before ? before : "");
+    snprintf(path, sizeof path, "/channels/%s/messages?limit=%d%s%s", chat, limit, ref ? "&" : "", ref ? side : "");
+    if (ref) snprintf(path + strlen(path), sizeof path - strlen(path), "=%s", ref);
     pthread_mutex_lock(&mu);
     chan *c = mget(&chans, chat);
     if (c) c->watched = 1;
@@ -873,6 +879,165 @@ static void cmd_history(const char *chat, const char *before, int limit, const c
     }
     free(b.p);
     uc_emit("history_done", "chat", chat, id ? "for" : NULL, id, NULL);
+}
+
+/* ---- find ----
+ * People by name from what is known here; what people wrote and their files
+ * (more) with Discord's own search, a server or chat at a time. */
+
+static int has_words(const char *s, const char *lower) {
+    if (!s) return 0;
+    /* (letters beyond ASCII match as they are written) */
+    return strcasestr(s, lower) != NULL;
+}
+
+static void find_people(const char *query, const char *id) {
+    if (*query == '@') query++;
+    int got = 0;
+    pthread_mutex_lock(&mu);
+    /* friends first, then others there is a chat with */
+    for (int friends = 1; friends >= 0; friends--)
+        for (size_t b = 0; b < users.nb && got < 20; b++)
+            for (ent *e = users.b[b]; e && got < 20; e = e->next) {
+                user *u = e->val;
+                chan *dm = mget(&by_recipient, u->id);
+                if (u->friend != friends || (!u->friend && !dm) || !strcmp(u->id, me) || (!has_words(u->name, query) && !has_words(u->tag, query))) continue;
+                got++;
+                yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val *o = yyjson_mut_obj(d);
+                yyjson_mut_doc_set_root(d, o);
+                char t[300];
+                yyjson_mut_obj_add_str(d, o, "ev", "found");
+                yyjson_mut_obj_add_strcpy(d, o, "for", id);
+                yyjson_mut_obj_add_str(d, o, "kind", u->bot ? "bot" : "person");
+                /* no chat with them yet: open_person makes it */
+                if (dm) yyjson_mut_obj_add_strcpy(d, o, "chat", dm->id);
+                else yyjson_mut_obj_add_strcpy(d, o, "user", u->id);
+                yyjson_mut_obj_add_strcpy(d, o, "title", u->name ? u->name : "?");
+                snprintf(t, sizeof t, "%s%s%s", u->tag ? "@" : "", u->tag ? u->tag : "", u->friend ? " · friend" : "");
+                yyjson_mut_obj_add_strcpy(d, o, "sub", t);
+                if (u->avatar) {
+                    snprintf(t, sizeof t, "a:%s/%s", u->id, u->avatar);
+                    yyjson_mut_obj_add_strcpy(d, o, "photo", t);
+                }
+                uc_emit_doc(d);
+            }
+    pthread_mutex_unlock(&mu);
+}
+
+/* where to search: a server ("g<id>") or a chat, the newest first */
+typedef struct { char id[32]; uint64_t last; } place;
+static int newer_place(const void *a, const void *b) {
+    uint64_t x = ((const place *)a)->last, y = ((const place *)b)->last;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+#define FIND_SERVERS 8
+#define FIND_CHATS 6
+static atomic_uint find_turn; /* a newer find ends the one before */
+
+/* the matches in one place; false when Discord doesn't answer */
+static int find_in(const char *where, const char *param, const char *words, const char *kind, const char *id) {
+    char path[1600];
+    snprintf(path, sizeof path, "/%s/%s/messages/search?%s=%s", *where == 'g' ? "guilds" : "channels", *where == 'g' ? where + 1 : where, param, words);
+    buf b = {0};
+    long st = rest("GET", path, NULL, &b);
+    yyjson_doc *r = st == 200 ? yyjson_read(b.p, b.n, 0) : NULL;
+    size_t i, n, j, k;
+    yyjson_val *hit, *m;
+    /* each hit is a list: the message, maybe with those around it */
+    yyjson_arr_foreach(get(yyjson_doc_get_root(r), "messages"), i, n, hit) yyjson_arr_foreach(hit, j, k, m) {
+        const char *cid = uc_str(m, "channel_id");
+        if (!cid || (k > 1 && !yyjson_get_bool(get(m, "hit")))) continue;
+        pthread_mutex_lock(&mu);
+        yyjson_mut_doc *d = msg_doc(m, cid, 1);
+        chan *c = mget(&chans, cid);
+        char title[600] = "";
+        if (c) snprintf(title, sizeof title, "%s%s%s", c->title ? c->title : "", c->g && c->g->name ? " · " : "", c->g && c->g->name ? c->g->name : "");
+        char photo[200] = "";
+        if (c && c->photo) snprintf(photo, sizeof photo, "%s", c->photo);
+        pthread_mutex_unlock(&mu);
+        if (!d) continue;
+        yyjson_mut_val *o = yyjson_mut_doc_get_root(d);
+        yyjson_mut_obj_remove_key(o, "context");
+        yyjson_mut_obj_add_strcpy(d, o, "for", id);
+        yyjson_mut_obj_add_str(d, o, "in", kind);
+        yyjson_mut_obj_add_strcpy(d, o, "chat_title", title);
+        if (*photo) yyjson_mut_obj_add_strcpy(d, o, "chat_photo", photo);
+        uc_emit_doc(d);
+    }
+    yyjson_doc_free(r);
+    free(b.p);
+    return st == 200;
+}
+
+static void cmd_find(const char *query, int more, const char *id) {
+    unsigned turn = atomic_fetch_add(&find_turn, 1) + 1;
+    if (!more) {
+        find_people(query, id);
+        uc_emit("find_done", "for", id, NULL);
+        return;
+    }
+    char *words = curl_easy_escape(NULL, query, 0);
+    if (!words || strlen(words) > 1200) {
+        curl_free(words);
+        uc_emit("find_done", "for", id, "note", "too long to search for", NULL);
+        return;
+    }
+    size_t np = 0, servers = 0, chats = 0, missed = 0;
+    pthread_mutex_lock(&mu);
+    place *ps = calloc(nchan + 1, sizeof *ps);
+    for (size_t k = 0; ps && k < nchan; k++) {
+        chan *c = chan_list[k];
+        if (!c->visible || !c->last) continue;
+        char at[32];
+        snprintf(at, sizeof at, "%s%s", c->g ? "g" : "", c->g ? c->g->id : c->id);
+        size_t p = 0;
+        while (p < np && strcmp(ps[p].id, at)) p++;
+        if (p == np) snprintf(ps[np++].id, sizeof ps[p].id, "%s", at);
+        if (c->last > ps[p].last) ps[p].last = c->last;
+    }
+    pthread_mutex_unlock(&mu);
+    if (np) qsort(ps, np, sizeof *ps, newer_place);
+    for (size_t p = 0; p < np && atomic_load(&find_turn) == turn; p++) {
+        size_t *count = *ps[p].id == 'g' ? &servers : &chats;
+        if (*count >= (count == &servers ? FIND_SERVERS : FIND_CHATS)) continue;
+        ++*count;
+        /* (one after the other: Discord allows few searches at a time) */
+        int ok = find_in(ps[p].id, "content", words, "messages", id);
+        if (ok && atomic_load(&find_turn) == turn) ok = find_in(ps[p].id, "attachment_filename", words, "files", id);
+        missed += !ok;
+    }
+    free(ps);
+    curl_free(words);
+    char note[200];
+    snprintf(note, sizeof note, "Discord: searched the %zu newest servers and %zu newest chats", servers, chats);
+    if (missed) snprintf(note + strlen(note), sizeof note - strlen(note), " (%zu didn't answer)", missed);
+    uc_emit("find_done", "for", id, "note", note, NULL);
+}
+
+/* the chat with a person, made when there is none */
+static void cmd_open_person(const char *uid, const char *id) {
+    char body[80];
+    snprintf(body, sizeof body, "{\"recipient_id\":\"%.24s\"}", uid);
+    buf b = {0};
+    long st = strspn(uid, "0123456789") == strlen(uid) ? rest("POST", "/users/@me/channels", body, &b) : 400;
+    if (st == 200) {
+        yyjson_doc *r = yyjson_read(b.p, b.n, 0);
+        pthread_mutex_lock(&mu);
+        chan *c = note_chan(yyjson_doc_get_root(r), NULL);
+        char cid[24] = "";
+        if (c) {
+            snprintf(cid, sizeof cid, "%s", c->id);
+            emit_chat(c, NULL);
+        }
+        pthread_mutex_unlock(&mu);
+        yyjson_doc_free(r);
+        if (*cid) uc_emit("opened", "chat", cid, id ? "for" : NULL, id, NULL);
+    } else {
+        rest_error_for(id, "can't open that chat", st, &b);
+    }
+    free(b.p);
 }
 
 /* one message (users can't ask for it alone: the one around it) */
@@ -1538,7 +1703,14 @@ static void *job(void *arg) {
     slots--;
     pthread_mutex_unlock(&slots_mu);
     if (!strcmp(cmd, "history") && chat)
-        cmd_history(chat, uc_str(c, "before"), (int)yyjson_get_int(get(c, "limit")), uc_str(c, "id"));
+    {
+        const char *side = uc_str(c, "around") ? "around" : uc_str(c, "after") ? "after" : "before";
+        cmd_history(chat, side, uc_str(c, side), (int)yyjson_get_int(get(c, "limit")), uc_str(c, "id"));
+    }
+    else if (!strcmp(cmd, "find") && uc_str(c, "query") && uc_str(c, "id"))
+        cmd_find(uc_str(c, "query"), yyjson_get_bool(get(c, "more")), uc_str(c, "id"));
+    else if (!strcmp(cmd, "open_person") && uc_str(c, "user"))
+        cmd_open_person(uc_str(c, "user"), uc_str(c, "id"));
     else if (!strcmp(cmd, "send") && chat) {
         char *text = with_mentions(uc_str(c, "text"), get(c, "mentions"));
         cmd_send(chat, text, uc_str(c, "reply_to"), uc_str(c, "id"));
@@ -1628,7 +1800,7 @@ void dc_gw_send(const char *json) {
 
 int dc_cmd(const char *cmd, yyjson_val *c) {
     if (dc_call_cmd(cmd, c)) return 1;
-    static const char *slow[] = {"history", "send", "send_file", "read", "get", "edit", "delete", "react", "download", "topics", "vote", "stickers", "gif_search", "send_gif", "previews", "press"};
+    static const char *slow[] = {"history", "find", "open_person", "send", "send_file", "read", "get", "edit", "delete", "react", "download", "topics", "vote", "stickers", "gif_search", "send_gif", "previews", "press"};
     for (size_t i = 0; i < sizeof slow / sizeof *slow; i++)
         if (!strcmp(cmd, slow[i])) {
             if (!*token) { uc_error_for(uc_str(c, "id"), "not logged in to Discord"); return 1; }
@@ -1827,7 +1999,11 @@ static void on_ready(yyjson_val *d) {
     size_t i, n;
     yyjson_val *x;
     yyjson_arr_foreach(get(d, "users"), i, n, x) note_user(x);
-    yyjson_arr_foreach(get(d, "relationships"), i, n, x) note_user(get(x, "user"));
+    yyjson_arr_foreach(get(d, "relationships"), i, n, x) {
+        /* (the person whole, or their id with the person in `users`) */
+        user *u = get(x, "user") ? note_user(get(x, "user")) : mget(&users, uc_str(x, "id"));
+        if (u) u->friend = yyjson_get_int(get(x, "type")) == 1;
+    }
     note_reads(get(d, "read_state"));
     yyjson_arr_foreach(get(d, "private_channels"), i, n, x) note_chan(x, NULL);
     yyjson_val *merged = get(d, "merged_members");

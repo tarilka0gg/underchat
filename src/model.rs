@@ -188,9 +188,47 @@ pub struct Chat {
     pub channel: bool,
     /// A Discord server's voice channel: c joins it.
     pub voice: bool,
+    /// Not in the list: found with `/` and here while it is open.
+    pub guest: bool,
+    /// `messages` are an older part of the chat (around a found message),
+    /// not up to the newest: which part, for the answers about it.
+    pub part: Option<u64>,
 }
 
 impl Chat {
+    pub fn new(account: &str, id: &str, net: Net) -> Chat {
+        Chat {
+            account: account.into(),
+            id: id.into(),
+            net,
+            title: String::new(),
+            unread: 0,
+            order: 0,
+            last: None,
+            photo: None,
+            context: Default::default(),
+            info: None,
+            messages: Vec::new(),
+            history: History::Unloaded,
+            asked_at: 0,
+            parent: None,
+            forum: false,
+            threads: false,
+            channel: false,
+            voice: false,
+            guest: false,
+            part: None,
+        }
+    }
+
+    /// Let go of the messages: asked for again when it is looked at.
+    pub fn unload(&mut self) {
+        self.messages.clear();
+        self.history = History::Unloaded;
+        self.asked_at = 0;
+        self.part = None;
+    }
+
     pub fn last(&self) -> Option<&Message> {
         self.messages.last().filter(|m| self.last.as_ref().is_none_or(|l| m.time >= l.time)).or(self.last.as_ref())
     }
@@ -265,26 +303,7 @@ mod tests {
     }
     #[test]
     fn put_orders_and_replaces() {
-        let mut c = Chat {
-            account: "x".into(),
-            id: "1".into(),
-            net: Net::Telegram,
-            title: "t".into(),
-            unread: 0,
-            order: 0,
-            last: None,
-            photo: None,
-            context: Default::default(),
-            info: None,
-            messages: vec![],
-            history: History::Unloaded,
-            asked_at: 0,
-            parent: None,
-            forum: false,
-            threads: false,
-            channel: false,
-            voice: false,
-        };
+        let mut c = Chat::new("x", "1", Net::Telegram);
         c.put(m("5", 50), None);
         c.put(m("3", 30), None);
         c.put(m("9", 50), None);
