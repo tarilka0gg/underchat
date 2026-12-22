@@ -57,9 +57,11 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// The same thing: two accounts of a network find the same channels, and
+    /// the same messages in groups both are in.
     fn is(&self, o: &Hit) -> bool {
         let id = |h: &Hit| h.msg.as_ref().map(|m| m.id.clone());
-        self.account == o.account && self.chat == o.chat && self.user == o.user && id(self) == id(o)
+        self.net == o.net && self.chat == o.chat && self.user == o.user && id(self) == id(o)
     }
 
     fn has(&self, words: &str) -> bool {
@@ -269,10 +271,13 @@ impl App {
             _ => return,
         };
         let row = self.row();
+        let shown = self.only_account() == Some(account);
         let hits = &mut self.look.hits;
         if let Some(old) = hits.iter().position(|h| h.is(&hit)) {
             // a file is found among the messages too: it belongs to the files
-            if hits[old].kind >= hit.kind {
+            // (found by both accounts: the one the list shows opens it)
+            let ours = shown && hits[old].account != hit.account;
+            if hits[old].kind > hit.kind || hits[old].kind == hit.kind && !ours {
                 return;
             }
             hits.remove(old);
@@ -619,9 +624,9 @@ impl App {
 
     fn hit_title(&self, h: &Hit) -> String {
         match h.msg.as_ref().and_then(|_| self.find_chat(&h.account, &h.chat)) {
-            Some(c) => self.full_title(c),
-            None if h.title.is_empty() => "a chat".into(),
-            None => h.title.clone(),
+            Some(c) if !self.chats[c].title.is_empty() => self.full_title(c),
+            _ if h.title.is_empty() => "a chat".into(),
+            _ => h.title.clone(),
         }
     }
 
@@ -866,6 +871,26 @@ mod tests {
         r.key(Key::Esc);
         assert_eq!((r.app.focus == Focus::List, r.rows()), (true, vec!["Message the word".to_string()]), "back at what was found");
         assert!(r.app.picked_hit().is_some());
+    }
+
+    #[test]
+    fn two_accounts_find_a_channel_once() {
+        let (mut app, _hub) = window(vec![account("t1", Net::Telegram), account("t2", Net::Telegram)]);
+        for c in "/news".chars() {
+            app.key(Key::Char(c));
+        }
+        app.look.due = Some(Instant::now());
+        app.look_now();
+        let id = format!("find:{}:0", app.look.turn);
+        for a in ["t2", "t1", "t2"] {
+            for (kind, chat) in [("channel", "-9"), ("channel", "-10")] {
+                let body = json!({ "ev": "found", "for": id, "kind": kind, "chat": chat, "title": "News" });
+                app.on_event(crate::Event { account: a.into(), body: Some(body) });
+            }
+            app.on_event(crate::Event { account: a.into(), body: Some(message("7", "-5", "news", 9, json!({ "for": id, "in": "messages" }))) });
+        }
+        assert_eq!(app.rows_len(), 3);
+        assert!(app.look.hits.iter().all(|h| h.account == "t1"), "opened with the account the list shows");
     }
 
     #[test]
