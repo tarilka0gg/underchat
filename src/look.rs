@@ -57,8 +57,7 @@ pub struct Hit {
 }
 
 impl Hit {
-    /// The same thing: two accounts of a network find the same channels, and
-    /// the same messages in groups both are in.
+    /// The same thing (a file is found among the messages too).
     fn is(&self, o: &Hit) -> bool {
         let id = |h: &Hit| h.msg.as_ref().map(|m| m.id.clone());
         self.net == o.net && self.chat == o.chat && self.user == o.user && id(self) == id(o)
@@ -120,13 +119,9 @@ impl App {
         self.search.is_some() || !self.filter.is_empty()
     }
 
-    /// The accounts a search is for: all of them on the All tab, else the
-    /// one the list shows.
+    /// The account a search is for: the one the list shows (`A` picks it).
     fn look_accounts(&self) -> Vec<String> {
-        match self.tab_net() {
-            None => self.accounts.iter().map(|a| a.id.clone()).collect(),
-            Some(_) => self.only_account().map(str::to_string).into_iter().collect(),
-        }
+        self.only_account().map(str::to_string).into_iter().collect()
     }
 
     /// The words changed (or the tab): what still fits stays until the
@@ -218,6 +213,10 @@ impl App {
                 Some("error") => self.say(format!("not joined: {}", body["text"].as_str().unwrap_or("?"))),
                 _ => self.say("joined"),
             },
+            (Some("leave"), ..) => match body["ev"].as_str() {
+                Some("error") => self.say(format!("not left: {}", body["text"].as_str().unwrap_or("?"))),
+                _ => self.say("left"),
+            },
             _ => return false,
         }
         true
@@ -271,13 +270,10 @@ impl App {
             _ => return,
         };
         let row = self.row();
-        let shown = self.only_account() == Some(account);
         let hits = &mut self.look.hits;
         if let Some(old) = hits.iter().position(|h| h.is(&hit)) {
             // a file is found among the messages too: it belongs to the files
-            // (found by both accounts: the one the list shows opens it)
-            let ours = shown && hits[old].account != hit.account;
-            if hits[old].kind > hit.kind || hits[old].kind == hit.kind && !ours {
+            if hits[old].kind >= hit.kind {
                 return;
             }
             hits.remove(old);
@@ -545,6 +541,42 @@ impl App {
         }
     }
 
+    /// `X`: leave the group or channel that is open or picked, after a yes.
+    pub fn ask_leave(&mut self) {
+        let Some(c) = self.current() else { return };
+        // (a topic is left with the group it is in)
+        let c = self.chats[c].parent.as_deref().and_then(|p| self.find_chat(&self.chats[c].account, p)).unwrap_or(c);
+        let ch = &self.chats[c];
+        if ch.net != Net::Telegram {
+            self.say(format!("leaving works for Telegram only so far, not {}", ch.net.name()));
+        } else if ch.guest {
+            self.say("you are not in it (J joins)");
+        } else if !ch.id.parse::<i64>().is_ok_and(|id| id < 0) {
+            self.say("only groups and channels can be left");
+        } else {
+            let of = self.account_name(&ch.account).map_or(String::new(), |n| format!(" with the account {n}"));
+            let ask = format!("leave {}{of}?  X/y yes  other key no", ch.title);
+            self.confirm_leave = Some((ch.account.clone(), ch.id.clone()));
+            self.say(ask);
+        }
+    }
+
+    pub fn leave(&mut self, account: &str, chat: &str) {
+        let Some(id) = self.find_chat(account, chat).and_then(|_| chat.parse::<i64>().ok()) else { return };
+        // back to the list: a chat being read would stay in it
+        self.focus = crate::Focus::List;
+        if let Some(h) = self.helpers.get_mut(account) {
+            h.send(json!({ "cmd": "td", "id": "leave:", "request": { "@type": "leaveChat", "chat_id": id } }));
+            self.say("leaving…");
+        }
+    }
+
+    /// An account's name where its network has more than one here.
+    pub fn account_name(&self, account: &str) -> Option<&str> {
+        let a = self.accounts.iter().find(|a| a.id == account)?;
+        (self.accounts.iter().filter(|x| x.net == a.net).count() > 1).then_some(a.name.as_str())
+    }
+
     /// Left of the bottom line while searching.
     pub fn look_state(&self, rows: usize) -> String {
         let l = &self.look;
@@ -593,9 +625,8 @@ impl App {
         let mark = if picked { format!("{ACCENT}▌\x1b[39m") } else { " ".into() };
         let w = list_w.saturating_sub(aw + 1);
         let x = aw + 2;
-        let net = if self.tab_net().is_none() { ["TG", "WA", "DC"][h.net as usize] } else { "" };
         let time = h.msg.as_ref().map_or(String::new(), |m| crate::model::when(m.time));
-        let right = format!("{time}{}{net}", if time.is_empty() || net.is_empty() { "" } else { " " });
+        let right = time;
         let title = self.hit_title(h);
         let below = match &h.msg {
             Some(m) => {
@@ -779,35 +810,33 @@ mod tests {
     }
 
     #[test]
-    fn found_things_go_under_the_chats_of_every_network() {
+    fn found_things_go_under_the_chats() {
         let mut r = Rig::new();
         r.keys("/a");
         assert!(r.app.look.due.is_none(), "one letter is not worth asking for");
         r.keys("nn");
-        assert_eq!(r.rows(), ["Ann", "Annex"], "all accounts on the All tab");
+        assert_eq!(r.rows(), ["Ann"], "the All tab: only the shown account's");
         let id = r.pause();
         assert_eq!(id, format!("find:{}:0", r.app.look.turn));
-        r.say("wa", json!({ "ev": "found", "for": id, "kind": "person", "chat": "1@s", "title": "Anna", "sub": "+4412" }));
+        r.say("tg", json!({ "ev": "found", "for": id, "kind": "person", "chat": "1@s", "title": "Anna", "sub": "+4412" }));
         r.say("tg", message("3", "6", "ann.pdf", 50, json!({ "for": id, "in": "messages", "chat_title": "Work" })));
         r.say("tg", message("3", "6", "ann.pdf", 50, json!({ "for": id, "in": "files", "chat_title": "Work" })));
         r.say("tg", message("4", "6", "old ann", 40, json!({ "for": id, "in": "messages", "chat_title": "Work" })));
-        r.say("wa", message("4", "1@s", "new ann", 60, json!({ "for": id, "in": "messages", "chat_title": "Anna" })));
+        r.say("tg", message("4", "1@s", "new ann", 60, json!({ "for": id, "in": "messages", "chat_title": "Anna" })));
         r.say("tg", json!({ "ev": "found", "for": id, "kind": "channel", "chat": "-9", "title": "Ann News", "sub": "@annnews" }));
         // in the list already, and found again: once
         r.say("tg", json!({ "ev": "found", "for": id, "kind": "person", "chat": "5", "title": "Ann" }));
         r.say("tg", json!({ "ev": "found", "for": id, "kind": "channel", "chat": "-9", "title": "Ann News" }));
         // the answer to earlier words
         r.say("tg", json!({ "ev": "found", "for": "find:0:0", "kind": "bot", "chat": "8", "title": "late" }));
-        let want = ["Ann", "Annex", "Person Anna", "Channel Ann News", "Message new ann", "Message old ann", "File ann.pdf"];
+        let want = ["Ann", "Person Anna", "Channel Ann News", "Message new ann", "Message old ann", "File ann.pdf"];
         assert_eq!(r.rows(), want);
         assert!(r.app.look_busy());
-        for a in ["tg", "wa", "dc"] {
-            r.say(a, json!({ "ev": "find_done", "for": id }));
-        }
+        r.say("tg", json!({ "ev": "find_done", "for": id }));
         assert!(!r.app.look_busy());
         assert!(r.app.chats.iter().all(|c| c.messages.is_empty()), "what was found is not taken for new messages");
         let s = r.screen();
-        for w in ["people", "channels", "messages", "files", "Ann News", "7 found"] {
+        for w in ["people", "channels", "messages", "files", "Ann News", "6 found"] {
             assert!(s.contains(w), "{w}: {s}");
         }
         // more letters: what doesn't fit goes at once, the rest is kept
@@ -874,23 +903,62 @@ mod tests {
     }
 
     #[test]
-    fn two_accounts_find_a_channel_once() {
-        let (mut app, _hub) = window(vec![account("t1", Net::Telegram), account("t2", Net::Telegram)]);
-        for c in "/news".chars() {
-            app.key(Key::Char(c));
-        }
-        app.look.due = Some(Instant::now());
-        app.look_now();
-        let id = format!("find:{}:0", app.look.turn);
-        for a in ["t2", "t1", "t2"] {
-            for (kind, chat) in [("channel", "-9"), ("channel", "-10")] {
-                let body = json!({ "ev": "found", "for": id, "kind": kind, "chat": chat, "title": "News" });
-                app.on_event(crate::Event { account: a.into(), body: Some(body) });
+    fn a_search_is_for_the_account_picked_with_a() {
+        let (app, hub) = window(vec![account("t1", Net::Telegram), account("t2", Net::Telegram)]);
+        hub.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut r = Rig { app, hub: std::io::BufReader::new(hub) };
+        r.say("t1", json!({ "ev": "chat", "id": "5", "title": "News one", "order": 9 }));
+        r.say("t2", json!({ "ev": "chat", "id": "6", "title": "News two", "order": 8 }));
+        for (a, own) in [("t1", "News one"), ("t2", "News two")] {
+            assert_eq!(r.app.tab, 0, "the All tab");
+            r.keys("/news");
+            r.app.look.due = Some(Instant::now());
+            r.asked();
+            r.app.look_now();
+            let asked = r.asked();
+            assert_eq!(asked.iter().filter(|(_, c)| c["cmd"] == "find").map(|(a, _)| a.as_str()).collect::<Vec<_>>(), [a]);
+            let id = asked[0].1["id"].as_str().unwrap().to_string();
+            // the same thing twice, and a file that is among the messages too
+            for _ in 0..2 {
+                r.say(a, json!({ "ev": "found", "for": id, "kind": "channel", "chat": "-9", "title": "News" }));
+                r.say(a, message("7", "-5", "news", 9, json!({ "for": id, "in": "messages" })));
             }
-            app.on_event(crate::Event { account: a.into(), body: Some(message("7", "-5", "news", 9, json!({ "for": id, "in": "messages" }))) });
+            assert_eq!(r.rows(), [own, "Channel News", "Message news"]);
+            r.key(Key::Enter);
+            r.key(Key::Char('A'));
+            assert_eq!(r.app.look.hits.len(), 0, "what the other account found is gone");
+            r.key(Key::Esc);
         }
-        assert_eq!(app.rows_len(), 3);
-        assert!(app.look.hits.iter().all(|h| h.account == "t1"), "opened with the account the list shows");
+    }
+
+    #[test]
+    fn a_channel_is_left_after_a_yes_only() {
+        let mut r = Rig::new();
+        r.say("tg", json!({ "ev": "chat", "id": "-9", "title": "News", "order": 99, "channel": true }));
+        assert!(r.screen().contains("News"));
+        r.key(Key::Char('G'));
+        r.key(Key::Char('g'));
+        let at = r.rows().iter().position(|t| t == "News").unwrap();
+        (0..at).for_each(|_| r.key(Key::Down));
+        r.asked();
+        r.key(Key::Char('X'));
+        r.key(Key::Char('n'));
+        assert!(!r.asked().iter().any(|(_, c)| c["cmd"] == "td"), "no is no");
+        r.key(Key::Char('X'));
+        assert!(r.screen().contains("leave News?"));
+        r.key(Key::Char('y'));
+        let (a, c) = r.asked().into_iter().find(|(_, c)| c["cmd"] == "td").unwrap();
+        assert_eq!((a.as_str(), &c["request"]), ("tg", &json!({ "@type": "leaveChat", "chat_id": -9 })));
+        r.say("tg", json!({ "ev": "error", "for": "leave:", "text": "no" }));
+        assert!(r.screen().contains("not left: no"));
+        r.say("tg", json!({ "ev": "chat", "id": "-9", "title": "News", "order": 0, "gone": true }));
+        assert!(!r.rows().contains(&"News".to_string()));
+        // a person is not left
+        r.key(Key::Char('g'));
+        r.asked();
+        r.key(Key::Char('X'));
+        r.key(Key::Char('y'));
+        assert!(!r.asked().iter().any(|(_, c)| c["cmd"] == "td"));
     }
 
     #[test]

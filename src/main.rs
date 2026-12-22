@@ -590,6 +590,8 @@ struct App {
     editing: Option<String>,
     /// The message `D` asked about: D or y deletes it.
     confirm_delete: Option<String>,
+    /// The chat `X` asks about before it is left: account, chat.
+    confirm_leave: Option<(String, String)>,
     /// The voice call going on (one at a time).
     call: Option<Call>,
     /// Ring the terminal's bell with the next frame.
@@ -729,6 +731,7 @@ impl App {
             presence: HashMap::new(),
             actions: HashMap::new(),
             confirm_delete: None,
+            confirm_leave: None,
             call: None,
             bell: false,
             feeds: HashMap::new(),
@@ -802,8 +805,7 @@ impl App {
 
     fn visible(&self) -> Vec<usize> {
         let net = self.tab_net();
-        // a search on the All tab goes through every account
-        let only = self.only_account().filter(|_| net.is_some() || !self.looking_for());
+        let only = self.only_account();
         let filter = self.search.as_deref().unwrap_or(&self.filter).to_lowercase();
         let pass = |i: usize| {
             let c = &self.chats[i];
@@ -979,6 +981,14 @@ impl App {
                 self.delete_message(&id);
             } else {
                 self.say("not deleted");
+            }
+            return;
+        }
+        if let Some((account, chat)) = self.confirm_leave.take() {
+            if matches!(k, Key::Char('X' | 'y' | 'Y')) {
+                self.leave(&account, &chat);
+            } else {
+                self.say("not left");
             }
             return;
         }
@@ -2269,6 +2279,7 @@ impl App {
             }
             Key::Char('a') => self.screen = Screen::Accounts(0, false),
             Key::Char('A') => self.next_account(),
+            Key::Char('X') => self.ask_leave(),
             Key::Char('C') => self.swap_sections(),
             Key::Up | Key::Char('k') => self.pick(self.sel.saturating_sub(1)),
             Key::Down | Key::Char('j') => self.pick((self.sel + 1).min(n.saturating_sub(1))),
@@ -2387,6 +2398,7 @@ impl App {
             Key::Char('e') => self.open_reactions(),
             Key::Char('+') => self.react("👍"),
             Key::Char('D') => self.ask_delete(),
+            Key::Char('X') => self.ask_leave(),
             Key::Char('w') => self.toggle_layout(),
             Key::Char('s') | Key::CtrlS => self.open_picker(),
             Key::CtrlV => {
@@ -3047,6 +3059,7 @@ impl App {
         self.new_from = None;
         self.links = None;
         self.confirm_delete = None;
+        self.confirm_leave = None;
         self.button_pick = None;
         self.reacting = None;
         self.kb_sel = None;
@@ -5702,7 +5715,7 @@ impl App {
             Focus::List => format!("{} chats", visible.len()),
         };
         // a question waiting for its answer gets the whole line
-        let hints = if self.confirm_delete.is_some() { "" } else { hints };
+        let hints = if self.confirm_delete.is_some() || self.confirm_leave.is_some() { "" } else { hints };
         self.bottom(out, cols, rows, &left, hints);
     }
 
@@ -5999,6 +6012,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("t", "go to the message the picked answer quotes (or click the quote)"),
             ("E", "change your message (the picked one, else your newest)"),
             ("D", "delete the picked message (asks first)"),
+            ("X", "leave the Telegram group or channel, here or in the list (asks first)"),
             ("R", "reload the messages"),
             ("c / x / M", "call (Telegram person, Discord DM), answer / hang up / microphone off"),
             ("pgup/pgdn, ctrl-u/d", "scroll a page (older messages load)"),
