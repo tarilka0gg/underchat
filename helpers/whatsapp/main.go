@@ -140,6 +140,8 @@ func (a *app) handle(evt any) {
 		emitErr("pairing failed: %v", e.Error)
 	case *events.Receipt:
 		a.onReceipt(e)
+	case *events.MarkChatAsRead:
+		a.onMarkRead(e)
 	case *events.Message:
 		a.onMessage(e)
 	case *events.HistorySync:

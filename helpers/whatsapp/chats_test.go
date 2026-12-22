@@ -5,6 +5,9 @@ import (
 	"testing"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -181,5 +184,37 @@ func TestSameSecondKeepsItsOrder(t *testing.T) {
 	}
 	if m, _ := a.store.oldestMsg(group); m.id != "9f" {
 		t.Fatalf("oldest %q", m.id)
+	}
+}
+
+// Reading on the phone clears the unread count here, up to what was read.
+func TestReadOnThePhone(t *testing.T) {
+	a := testApp(t)
+	a.store.upsertChat(group, "G", 100, 0, false)
+	for i, id := range []string{"a", "b", "c"} {
+		put(t, a, id, int64(100+i), &waE2E.Message{Conversation: proto.String(id)})
+		a.store.bumpUnread(group, 1)
+	}
+	unread := func() int { c, _ := a.store.chat(group); return c.unread }
+	jid, _ := types.ParseJID(group)
+	read := func(mine bool, ty types.ReceiptType, id string) {
+		a.handle(&events.Receipt{MessageSource: types.MessageSource{Chat: jid, IsFromMe: mine, IsGroup: true}, MessageIDs: []string{id}, Type: ty})
+	}
+	read(false, types.ReceiptTypeRead, "c") // another member read it
+	if unread() != 3 {
+		t.Fatalf("someone else's reading: %d", unread())
+	}
+	read(true, types.ReceiptTypeReadSelf, "b")
+	if unread() != 1 {
+		t.Fatalf("read up to b: %d", unread())
+	}
+	read(true, types.ReceiptTypeRead, "a") // an older one, late
+	if unread() != 1 {
+		t.Fatalf("a late receipt: %d", unread())
+	}
+	a.handle(&events.MarkChatAsRead{JID: jid, Action: &waSyncAction.MarkChatAsReadAction{Read: proto.Bool(true),
+		MessageRange: &waSyncAction.SyncActionMessageRange{LastMessageTimestamp: proto.Int64(102)}}})
+	if unread() != 0 {
+		t.Fatalf("marked as read: %d", unread())
 	}
 }

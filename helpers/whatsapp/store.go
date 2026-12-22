@@ -161,6 +161,18 @@ func (d *db) bumpUnread(jid string, n int) {
 	}
 }
 
+// readUpTo: read elsewhere up to time ts; at most what came later is still
+// unread. True when that changed the count.
+func (d *db) readUpTo(jid string, ts int64) bool {
+	r, err := d.Exec(`UPDATE chats SET unread = (SELECT COUNT(*) FROM msgs WHERE chat = ?1 AND from_me = 0 AND ts > ?2)
+WHERE jid = ?1 AND unread > (SELECT COUNT(*) FROM msgs WHERE chat = ?1 AND from_me = 0 AND ts > ?2)`, jid, ts)
+	if err != nil {
+		return false
+	}
+	n, _ := r.RowsAffected()
+	return n > 0
+}
+
 func (d *db) chat(jid string) (chatRow, bool) {
 	var c chatRow
 	err := d.QueryRow(`SELECT jid, name, ts, unread, archived FROM chats WHERE jid = ?`, jid).Scan(&c.jid, &c.name, &c.ts, &c.unread, &c.archived)

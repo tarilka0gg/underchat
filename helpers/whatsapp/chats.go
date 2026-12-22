@@ -468,8 +468,21 @@ func (a *app) send(chat string, m *waE2E.Message) {
 }
 
 // onReceipt: our messages delivered to the other phone, or read there.
+// Or our own, from the phone: a chat read there.
 func (a *app) onReceipt(e *events.Receipt) {
 	st := ""
+	if e.IsFromMe {
+		if e.Type == types.ReceiptTypeRead || e.Type == types.ReceiptTypeReadSelf {
+			chat, ts := a.canon(e.Chat).String(), int64(0)
+			for _, id := range e.MessageIDs {
+				if m, ok := a.store.getMsg(chat, id); ok {
+					ts = max(ts, m.ts)
+				}
+			}
+			a.readElsewhere(chat, ts)
+		}
+		return
+	}
 	switch e.Type {
 	case types.ReceiptTypeDelivered:
 		st = "delivered"
@@ -489,6 +502,24 @@ func (a *app) onReceipt(e *events.Receipt) {
 	}
 	if len(ids) > 0 {
 		emit(map[string]any{"ev": "status", "chat": chat, "ids": ids, "status": st})
+	}
+}
+
+// onMarkRead: a chat marked as read on the phone.
+func (a *app) onMarkRead(e *events.MarkChatAsRead) {
+	if !e.Action.GetRead() {
+		return
+	}
+	ts := e.Action.GetMessageRange().GetLastMessageTimestamp()
+	if ts == 0 && !e.Timestamp.IsZero() {
+		ts = e.Timestamp.Unix()
+	}
+	a.readElsewhere(a.canon(e.JID).String(), ts)
+}
+
+func (a *app) readElsewhere(chat string, ts int64) {
+	if ts > 0 && a.store.readUpTo(chat, ts) {
+		a.emitChat(chat)
 	}
 }
 
