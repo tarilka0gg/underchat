@@ -13,7 +13,7 @@ name = "chat"
 path = "src/main.rs"
 
 [dependencies]
-underlay = { git = "https://github.com/tarilka0gg/underlay", rev = "d36679b8e66da07350ef4e57c7a5b3214f7b42a5", default-features = false }
+underlay = { git = "https://github.com/tarilka0gg/underlay", rev = "a105bc2e2b7edf8d43b508a90b99478268aa7fd0", default-features = false }
 unicode-width = "0.2.2"
 rustix = { version = "1.1.6", default-features = false, features = ["std", "termios", "event", "stdio", "shm", "fs", "pipe"] }
 base64 = "0.23.1"

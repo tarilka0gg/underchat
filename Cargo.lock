@@ -921,8 +921,8 @@ dependencies = [
 
 [[package]]
 name = "underlay"
-version = "0.1.1"
-source = "git+https://github.com/tarilka0gg/underlay?rev=d36679b8e66da07350ef4e57c7a5b3214f7b42a5#d36679b8e66da07350ef4e57c7a5b3214f7b42a5"
+version = "0.3.0"
+source = "git+https://github.com/tarilka0gg/underlay?rev=a105bc2e2b7edf8d43b508a90b99478268aa7fd0#a105bc2e2b7edf8d43b508a90b99478268aa7fd0"
 dependencies = [
  "base64",
  "image",
