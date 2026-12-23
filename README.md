@@ -60,6 +60,8 @@ zoom and the Game of Life, drawn with ffmpeg. Taken in Ghostty.</sub>
 - **Calls.** Telegram one-to-one voice and video calls; Discord DM calls and
   voice channels, with video and watching others' screens. A call view shows
   who is in the call, who talks, mic and sound, and lets you pick devices.
+  Noise (fans, keys, the room) is taken out of your microphone by RNNoise, on
+  your computer; `n` in the call view switches it.
 - **Light.** About 100 MB for everything with three networks signed in, no CPU
   when idle, ~5 % of one core with six GIFs playing.
 
@@ -76,7 +78,7 @@ for every window you open.
 | `uc-tgcall` | C++ | [tgcalls](https://github.com/TelegramMessenger/tgcalls) over tg_owt (WebRTC) |
 | `uc-tgs` | C | rlottie (animated stickers) |
 | `uc-whatsapp` | Go | [whatsmeow](https://github.com/tulir/whatsmeow) |
-| `uc-discord`, `uc-dcvoice` | C | libcurl; [libdave](https://github.com/discord/libdave), Opus, libsodium, FFmpeg for calls |
+| `uc-discord`, `uc-dcvoice` | C | libcurl; [libdave](https://github.com/discord/libdave), Opus, RNNoise, libsodium, FFmpeg for calls |
 
 The helpers speak JSON lines over stdin/stdout: see [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -110,7 +112,7 @@ system's Python 3 with GTK 4 and WebKitGTK.
 Linux only. You need:
 
 - Rust 1.88+, Go 1.27+, a C and C++ compiler, CMake, Ninja, gperf, git, curl
-- libraries: OpenSSL, zlib, yyjson, libcurl, Opus, libsodium, PulseAudio
+- libraries: OpenSSL, zlib, yyjson, libcurl, Opus, RNNoise, libsodium, PulseAudio
   (or PipeWire's pulse layer), FFmpeg (libavcodec, libavutil, libswscale),
   rlottie, tg_owt (Telegram Desktop's WebRTC)
 - at run time: `ffmpeg` and `ffprobe`, `pango-view` and the Noto Color Emoji

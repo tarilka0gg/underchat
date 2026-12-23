@@ -94,6 +94,7 @@ static char stream_key[120], stream_user[24], stream_server[24];
 static pid_t stream_engine;
 static FILE *stream_in;
 static char in_dev[256], out_dev[256];      /* sound devices ("" = default) */
+static bool noise_off = true; /* take the noise out of our microphone */
 
 static void emit(const char *st, const char *reason) {
     char who[200];
@@ -397,6 +398,7 @@ static void maybe_start(void) {
     yyjson_mut_obj_add_strcpy(d, o, "user", dc_me());
     yyjson_mut_obj_add_strcpy(d, o, "channel", chan);
     yyjson_mut_obj_add_strcpy(d, o, "input", in_dev);
+    yyjson_mut_obj_add_bool(d, o, "noise_off", noise_off);
     yyjson_mut_obj_add_strcpy(d, o, "output", out_dev);
     const char *rt = getenv("XDG_RUNTIME_DIR");
     yyjson_mut_obj_add_strcpy(d, o, "video_dir", rt && *rt ? rt : "/tmp");
@@ -649,6 +651,13 @@ int dc_call_cmd(const char *cmd, yyjson_val *c) {
         pthread_mutex_lock(&mu);
         stop_watching(1);
         if (*chan) emit(state, NULL);
+        pthread_mutex_unlock(&mu);
+        return 1;
+    }
+    if (!strcmp(cmd, "call_noise")) {
+        pthread_mutex_lock(&mu);
+        noise_off = yyjson_get_bool(yyjson_obj_get(c, "off"));
+        if (engine_in) fprintf(engine_in, "{\"noise_off\":%s}\n", noise_off ? "true" : "false");
         pthread_mutex_unlock(&mu);
         return 1;
     }

@@ -35,7 +35,7 @@ $(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h disc
 	$(CC) $(CFLAGS) -I$(DAVE)/include -c -o $(OUT)/uc-dcvoice.o discord/uc-dcvoice.c
 	$(CC) $(CFLAGS) -c -o $(OUT)/dcvideo.o discord/dcvideo.c
 	$(LINK_CXX) -o $@ $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o -L$(DAVE)/lib -L$(DAVE)/lib64 -ldave -lmlspp -lhpke -ltls_syntax -lbytes \
-		-lcrypto -lcurl -lyyjson -lopus -lsodium -lpulse-simple -lpulse -lpthread -lm -lavcodec -lavutil -lswscale
+		-lcrypto -lcurl -lyyjson -lopus -lrnnoise -lsodium -lpulse-simple -lpulse -lpthread -lm -lavcodec -lavutil -lswscale
 	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o
 
 # the helpers on stand-ins for TDLib and Discord's servers, with the

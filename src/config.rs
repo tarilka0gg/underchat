@@ -25,6 +25,8 @@ pub struct Config {
     /// Call microphone and output (PulseAudio names); None = the default.
     pub call_input: Option<String>,
     pub call_output: Option<String>,
+    /// Take the noise out of the microphone in calls.
+    pub call_noise_off: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +59,17 @@ impl Layout {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { style: Style::OverMini, scale: 2.0, fill: true, layout: Layout::All, account: None, channels_first: true, call_input: None, call_output: None }
+        Config {
+            style: Style::OverMini,
+            scale: 2.0,
+            fill: true,
+            layout: Layout::All,
+            account: None,
+            channels_first: true,
+            call_input: None,
+            call_output: None,
+            call_noise_off: true,
+        }
     }
 }
 
@@ -97,6 +109,7 @@ impl Config {
                 ("channels", v) => c.channels_first = v != "below",
                 ("call_microphone", v) => c.call_input = (!v.is_empty() && v != "default").then(|| v.to_string()),
                 ("call_output", v) => c.call_output = (!v.is_empty() && v != "default").then(|| v.to_string()),
+                ("call_noise_removal", v) => c.call_noise_off = v != "off",
                 ("account", v) => c.account = (!v.is_empty() && v != "all").then(|| v.to_string()),
                 ("layout", v) => c.layout = [Layout::All, Layout::Info, Layout::One].into_iter().find(|l| l.name() == v).unwrap_or(c.layout),
                 _ => {}
@@ -112,7 +125,7 @@ impl Config {
 
     fn save_to_string(&self) -> String {
         format!(
-            "# underchat settings\n# pictures: over-mini, edge-mini, mini or image (g/G)\nstyle = {}\n# mini ASCII this many times finer than the terminal grid (z)\nscale = {}\n# the picture, dimmed, between the letter rows instead of black: on or off (b)\nfill = {}\n# an open chat: all (list, chat, info), info (chat and info) or one (the chat alone) (w)\nlayout = {}\n# the account the chat list shows (A)\naccount = {}\n# channels and servers: above or below people and groups (C)\nchannels = {}\n# calls: the microphone and the output (default, or a device from the call view's i / o)\ncall_microphone = {}\ncall_output = {}\n",
+            "# underchat settings\n# pictures: over-mini, edge-mini, mini or image (g/G)\nstyle = {}\n# mini ASCII this many times finer than the terminal grid (z)\nscale = {}\n# the picture, dimmed, between the letter rows instead of black: on or off (b)\nfill = {}\n# an open chat: all (list, chat, info), info (chat and info) or one (the chat alone) (w)\nlayout = {}\n# the account the chat list shows (A)\naccount = {}\n# channels and servers: above or below people and groups (C)\nchannels = {}\n# calls: the microphone and the output (default, or a device from the call view's i / o)\ncall_microphone = {}\ncall_output = {}\n# take the noise out of the microphone: on or off (n in the call view)\ncall_noise_removal = {}\n",
             self.style.name(),
             self.scale,
             if self.fill { "on" } else { "off" },
@@ -120,7 +133,8 @@ impl Config {
             self.account.as_deref().unwrap_or("all"),
             if self.channels_first { "above" } else { "below" },
             self.call_input.as_deref().unwrap_or("default"),
-            self.call_output.as_deref().unwrap_or("default")
+            self.call_output.as_deref().unwrap_or("default"),
+            if self.call_noise_off { "on" } else { "off" }
         )
     }
 }
@@ -142,10 +156,13 @@ mod tests {
                 account: None,
                 channels_first: true,
                 call_input: None,
-                call_output: None
+                call_output: None,
+                call_noise_off: true
             }
         );
         assert!(!Config::parse("channels = below").channels_first);
+        assert!(!Config::parse("call_noise_removal = off").call_noise_off);
+        assert!(Config::parse("call_output = default").call_noise_off);
         assert_eq!(Config::parse("account = telegram-17").account.as_deref(), Some("telegram-17"));
         assert_eq!(Config::parse("account = all").account, None);
         assert!(!Config::parse("fill = off").fill);

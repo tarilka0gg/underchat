@@ -337,3 +337,9 @@ when the file is on disk already, as Telegram's do.
 - `history` with `"around":"<message>"` (half older, half newer) or
   `"after":"<message>"`: a part of a chat around a found message. Always with
   an id, so that other windows' histories get no holes.
+
+## v26: noise removal in calls (2026-12-23)
+
+`{"cmd":"call_noise","off":bool}`: take the noise out of our microphone (true
+from the start). Applied at once, and to the next calls. The engines take it as
+`"noise_off"`, in their first line or later.

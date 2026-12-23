@@ -32,6 +32,7 @@ static time_t connected_at;
 static bool my_mute, my_deaf, their_mic_off;
 static char last_state[16];
 static char in_dev[256], out_dev[256];
+static bool noise_off = true; /* take the noise out of our microphone */
 static bool call_video;                 /* a video call (or asked for one) */
 static char video_them[600], video_me[600], my_video[16] = "off", their_video[16] = "inactive";
 static char versions[512] = "[\"9.0.0\",\"8.0.0\",\"7.0.0\",\"5.0.0\",\"2.7.7\"]";
@@ -231,6 +232,7 @@ static void engine_start(yyjson_val *ready, bool outgoing) {
     yyjson_mut_obj_add_int(d, o, "max_layer", yyjson_get_int(yyjson_obj_get(proto, "max_layer")));
     yyjson_mut_obj_add_strcpy(d, o, "custom", uc_str(ready, "custom_parameters") ? uc_str(ready, "custom_parameters") : "");
     yyjson_mut_obj_add_strcpy(d, o, "input", in_dev);
+    yyjson_mut_obj_add_bool(d, o, "noise_off", noise_off);
     yyjson_mut_obj_add_strcpy(d, o, "output", out_dev);
     /* video: a camera from the start for video calls; frame files kept in
        the user's runtime folder (memory, not disk) */
@@ -429,6 +431,13 @@ void tg_cmd_video(const char *mode) {
         else if (!strcmp(mode, "test")) fputs("{\"test_video\":true}\n", engine_in);
         else fputs("{\"camera\":false}\n", engine_in);
     }
+    pthread_mutex_unlock(&mu);
+}
+
+void tg_cmd_noise(bool off) {
+    pthread_mutex_lock(&mu);
+    noise_off = off;
+    if (engine_in) fprintf(engine_in, "{\"noise_off\":%s}\n", off ? "true" : "false");
     pthread_mutex_unlock(&mu);
 }
 

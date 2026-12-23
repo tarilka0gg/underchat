@@ -20,6 +20,7 @@
 // Stops when told to, or when stdin closes.
 
 #include "FakeAudioDeviceModule.h"
+#include <rnnoise.h>
 #include "Instance.h"
 #include "StaticThreads.h"
 #include "VideoCaptureInterface.h"
@@ -116,6 +117,8 @@ std::mutex dev_mu;
 std::string in_dev, out_dev;
 std::atomic<int> dev_gen{0};
 std::atomic<bool> deaf{false};
+// take the noise out of our microphone (RNNoise; adds 20 ms)
+std::atomic<bool> noise_off{true};
 
 long long now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -203,6 +206,7 @@ class Mic : public tgcalls::FakeAudioDeviceModule::Recorder {
 public:
     ~Mic() override {
         if (s_) pa_simple_free(s_);
+        if (ns_) rnnoise_destroy(ns_);
     }
     tgcalls::AudioFrame Record() override {
         tgcalls::AudioFrame f{};
@@ -216,6 +220,12 @@ public:
             return f;
         }
         if (pa_simple_read(s_, buf_.data(), buf_.size() * 2, nullptr) < 0) return f;
+        if (ns_ && noise_off.load()) {
+            std::array<float, 480> x;
+            std::copy(buf_.begin(), buf_.end(), x.begin());
+            rnnoise_process_frame(ns_, x.data(), x.data());
+            for (size_t i = 0; i < x.size(); i++) buf_[i] = int16_t(std::clamp(x[i], -32768.0f, 32767.0f));
+        }
         if (!muted_.load() && loud(buf_.data(), buf_.size(), 1)) me_talk.loud_at = now_ms();
         f.audio_samples = buf_.data();
         f.num_samples = buf_.size();
@@ -232,6 +242,7 @@ private:
     pa_simple *s_ = nullptr;
     int gen_ = 0;
     std::array<int16_t, 480> buf_{};  // 10 ms
+    DenoiseState *ns_ = rnnoise_create(nullptr);
 };
 
 // ---- video: frames into a file the window reads ----
@@ -410,6 +421,7 @@ int main(int argc, char **argv) {
     {
         std::lock_guard<std::mutex> l(dev_mu);
         in_dev = cfg["input"].string_value();
+        if (cfg["noise_off"].is_bool()) noise_off = cfg["noise_off"].bool_value();
         out_dev = cfg["output"].string_value();
     }
     auto mic = std::make_shared<Mic>();
@@ -464,6 +476,8 @@ int main(int argc, char **argv) {
             call->setMuteMicrophone(m["mute"].bool_value());
         } else if (m["deaf"].is_bool()) {
             deaf = m["deaf"].bool_value();
+        } else if (m["noise_off"].is_bool()) {
+            noise_off = m["noise_off"].bool_value();
         } else if (m["input"].is_string() || m["output"].is_string()) {
             {
                 std::lock_guard<std::mutex> l(dev_mu);

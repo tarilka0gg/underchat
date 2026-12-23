@@ -1277,7 +1277,7 @@ impl App {
         true
     }
 
-    /// Keys in the call view: m mic, d sound, i / o devices, x hang up,
+    /// Keys in the call view: m mic, d sound, n noise removal, i / o devices, x hang up,
     /// c answer, esc / v closes it.
     fn call_view_key(&mut self, k: &Key) {
         if let Some(p) = &mut self.dev_pick {
@@ -1318,6 +1318,16 @@ impl App {
                     if let Some(h) = self.helpers.get_mut(&a) {
                         h.send(json!({ "cmd": "deafen", "on": on }));
                     }
+                }
+            }
+            Key::Char('n') => {
+                self.config.call_noise_off = !self.config.call_noise_off;
+                self.config.save();
+                let off = self.config.call_noise_off;
+                if let Some(c) = &self.call
+                    && let Some(h) = self.helpers.get_mut(&c.account)
+                {
+                    h.send(json!({ "cmd": "call_noise", "off": off }));
                 }
             }
             Key::Char(ch @ ('i' | 'o')) => {
@@ -1405,7 +1415,7 @@ impl App {
             );
         }
         let top = y0 + 4;
-        let bottom = y0 + h - 3; // last row for people
+        let bottom = y0 + h - 4; // last row for people
         if let Some(p) = &self.dev_pick {
             let title = if p.input { "Microphone for calls" } else { "Output for calls" };
             let _ = write!(out, "\x1b[{top};{}H\x1b[1m{title}\x1b[0m  {DIM}↑↓ enter pick, esc back\x1b[0m", x0 + 2);
@@ -1531,18 +1541,24 @@ impl App {
         }
         // our controls
         let dev = |name: &Option<String>| name.as_ref().map_or("default".to_string(), |n| self.dev_desc.get(n).cloned().unwrap_or_else(|| n.clone()));
-        let keys = if state == "ringing" && incoming {
-            "c answer  x turn down  esc close".to_string()
+        // two rows: what we send and hear, then the rest
+        let (sound, keys) = if state == "ringing" && incoming {
+            (String::new(), "c answer  x turn down  esc close")
         } else {
-            format!(
-                "m mic {}  d sound {}  v camera  s screen  w watch a screen  i mic: {}  o out: {}  x hang up  esc close",
-                if muted { "OFF" } else { "on" },
-                if deaf { "OFF" } else { "on" },
-                fit(&dev(&self.config.call_input), 22).trim_end(),
-                fit(&dev(&self.config.call_output), 22).trim_end()
+            (
+                format!(
+                    "m mic {}  d sound {}  n noise removal {}  i mic: {}  o out: {}",
+                    if muted { "OFF" } else { "on" },
+                    if deaf { "OFF" } else { "on" },
+                    if self.config.call_noise_off { "on" } else { "OFF" },
+                    fit(&dev(&self.config.call_input), 22).trim_end(),
+                    fit(&dev(&self.config.call_output), 22).trim_end()
+                ),
+                "x hang up  v camera  s screen  w watch a screen  esc close",
             )
         };
-        let _ = write!(out, "\x1b[{};{}H{DIM}{}\x1b[0m", y0 + h - 2, x0 + 2, fit(&keys, inner));
+        let _ = write!(out, "\x1b[{};{}H{DIM}{}\x1b[0m", y0 + h - 3, x0 + 2, fit(&sound, inner));
+        let _ = write!(out, "\x1b[{};{}H{DIM}{}\x1b[0m", y0 + h - 2, x0 + 2, fit(keys, inner));
     }
 
     /// The call on the bottom line: who, how it's going, the keys for it.
@@ -1896,6 +1912,10 @@ impl App {
                     if fresh {
                         // a new call: its view opens, with the chosen devices
                         self.call_view = true;
+                        let off = self.config.call_noise_off;
+                        if let Some(h) = self.helpers.get_mut(&id) {
+                            h.send(json!({ "cmd": "call_noise", "off": off }));
+                        }
                         let (i, o) = (self.config.call_input.clone().unwrap_or_default(), self.config.call_output.clone().unwrap_or_default());
                         if (!i.is_empty() || !o.is_empty())
                             && let Some(h) = self.helpers.get_mut(&id)
@@ -5986,7 +6006,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("space", "show or hide a group's topics / a channel's threads (enter on a ▸ forum too)"),
             ("c", "voice call the picked person (Telegram) or DM (Discord), join a 🔊 voice channel; answers a ringing call"),
             ("x / M", "hang up or turn a call down / microphone off and on"),
-            ("v", "the call view: who is in it, talking, mic and sound; m mic, d sound, i / o devices"),
+            ("v", "the call view: who is in it, talking, mic and sound; m mic, d sound, n noise removal, i / o devices"),
             ("q", "quit"),
         ],
     ),

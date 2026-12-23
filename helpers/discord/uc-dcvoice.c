@@ -5,7 +5,7 @@
  * Opus; sound through PulseAudio / PipeWire.
  *
  * stdin, JSON lines: first {"endpoint","token","session","server","user",
- * "channel","input"?,"output"?}, then {"mute":bool}, {"deaf":bool} (hear
+ * "channel","input"?,"output"?,"noise_off"? (true)}, then {"mute":bool}, {"deaf":bool} (hear
  * nothing, send nothing), {"input":dev,"output":dev} (PulseAudio device
  * names; "" = the default), {"stop":true}. Stops when stdin closes.
  * stdout: {"state":"connecting|connected|ended|failed","reason"?},
@@ -21,6 +21,7 @@
 #include <math.h>
 #include <openssl/evp.h>
 #include <opus/opus.h>
+#include <rnnoise.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pulse/error.h>
@@ -60,6 +61,8 @@ static atomic_bool quit, muted, deaf, media_on;
 static pthread_mutex_t dev_mu = PTHREAD_MUTEX_INITIALIZER;
 static char in_dev[256], out_dev[256];
 static atomic_int dev_gen;
+/* take the noise out of our microphone */
+static atomic_bool noise_off = true;
 /* when we last heard ourselves (for "speaking") */
 static atomic_long my_loud;
 /* for the log: packets sent, received, decrypted end to end */
@@ -499,7 +502,19 @@ static pa_simple *pulse(pa_stream_direction_t dir) {
     return s;
 }
 
-/* microphone → Opus → DAVE → RTP → Discord */
+/* Takes noise (fans, keys, a room) out of 20 ms from the microphone, leaving
+ * the voice: RNNoise, mono, 10 ms at a time. Adds 20 ms. */
+static void clean(DenoiseState *st, int16_t *pcm) {
+    float x[480];
+    for (int at = 0; at < FRAME; at += 480) {
+        int16_t *p = pcm + at * CH;
+        for (int k = 0; k < 480; k++) x[k] = (p[2 * k] + p[2 * k + 1]) / 2.0f;
+        rnnoise_process_frame(st, x, x);
+        for (int k = 0; k < 480; k++) p[2 * k] = p[2 * k + 1] = (int16_t)(x[k] > 32767 ? 32767 : x[k] < -32768 ? -32768 : x[k]);
+    }
+}
+
+/* microphone → RNNoise → Opus → DAVE → RTP → Discord */
 static void *sender(void *arg) {
     (void)arg;
     /* tests: a 440 Hz tone instead of the microphone */
@@ -508,6 +523,7 @@ static void *sender(void *arg) {
     int gen = atomic_load(&dev_gen);
     double phase = 0;
     int err;
+    DenoiseState *ns = rnnoise_create(NULL);
     OpusEncoder *oe = opus_encoder_create(RATE, CH, OPUS_APPLICATION_VOIP, &err);
     opus_encoder_ctl(oe, OPUS_SET_BITRATE(64000));
     opus_encoder_ctl(oe, OPUS_SET_INBAND_FEC(1));
@@ -529,6 +545,7 @@ static void *sender(void *arg) {
             usleep(20000);
             memset(pcm, 0, sizeof pcm);
         }
+        if (!tone && ns && atomic_load(&noise_off)) clean(ns, pcm);
         ts += FRAME;
         int on = !atomic_load(&muted) && !atomic_load(&deaf) && (mic || tone);
         if (on && loud(pcm, FRAME * CH)) atomic_store(&my_loud, now_ms());
@@ -569,6 +586,7 @@ static void *sender(void *arg) {
     }
     if (mic) pa_simple_free(mic);
     opus_encoder_destroy(oe);
+    if (ns) rnnoise_destroy(ns);
     return NULL;
 }
 
@@ -1126,6 +1144,7 @@ int main(void) {
     TAKE(dave_group, "dave_group");
     TAKE(video_dir, "video_dir");
     listen_only = yyjson_get_bool(yyjson_obj_get(c, "listen_only"));
+    if (yyjson_is_false(yyjson_obj_get(c, "noise_off"))) atomic_store(&noise_off, false);
     yyjson_doc_free(cfg);
     if (!*endpoint || !*vtoken || !*vsession || !*me) {
         say_state("failed", "missing call details");
@@ -1155,6 +1174,8 @@ int main(void) {
         if (yyjson_is_bool(tv)) set_video(yyjson_get_bool(tv) ? "test" : NULL);
         yyjson_val *df = yyjson_obj_get(v, "deaf");
         if (yyjson_is_bool(df)) atomic_store(&deaf, yyjson_get_bool(df));
+        yyjson_val *no = yyjson_obj_get(v, "noise_off");
+        if (yyjson_is_bool(no)) atomic_store(&noise_off, yyjson_get_bool(no));
         yyjson_val *di = yyjson_obj_get(v, "input"), *dout = yyjson_obj_get(v, "output");
         if (yyjson_is_str(di) || yyjson_is_str(dout)) {
             pthread_mutex_lock(&dev_mu);
