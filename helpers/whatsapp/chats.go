@@ -332,8 +332,49 @@ func (a *app) onMessage(e *events.Message) {
 	} else {
 		a.store.bumpUnread(r.chat, 0)
 	}
-	emit(a.msgEvent(r))
+	ev := a.msgEvent(r)
+	if a.notifies(e, r) {
+		ev["notify"] = "text"
+	}
+	emit(ev)
 	a.emitChat(r.chat)
+}
+
+// notifies: whether the user's WhatsApp settings let a new message notify.
+func (a *app) notifies(e *events.Message, r msgRow) bool {
+	if r.fromMe || r.edited || a.archived(r.chat) {
+		return false
+	}
+	cli := a.client()
+	if cli == nil {
+		return false
+	}
+	ctx, cancel := ctx15()
+	defer cancel()
+	// (kept under the number or the hidden id, whichever the phone used)
+	for _, j := range []types.JID{e.Info.Chat.ToNonAD(), a.canon(e.Info.Chat), e.Info.RecipientAlt.ToNonAD(), e.Info.SenderAlt.ToNonAD()} {
+		if j.IsEmpty() || (e.Info.IsGroup && j.Server != types.GroupServer) {
+			continue
+		}
+		if s, err := cli.Store.ChatSettings.GetChatSettings(ctx, j); err == nil && s.MutedUntil.After(time.Now()) {
+			// a muted group still tells when it is to us
+			return e.Info.IsGroup && a.toMe(r.msg)
+		}
+	}
+	return true
+}
+
+// toMe: the message names us or answers one of ours.
+func (a *app) toMe(m *waE2E.Message) bool {
+	c := replyOf(m)
+	if c == nil {
+		c = unwrap(m).GetExtendedTextMessage().GetContextInfo()
+	}
+	mine := func(s string) bool {
+		j, err := types.ParseJID(s)
+		return err == nil && a.isMe(j.ToNonAD().String())
+	}
+	return slices.ContainsFunc(c.GetMentionedJID(), mine) || (c.GetStanzaID() != "" && mine(c.GetParticipant()))
 }
 
 // secretEdit: a message changed with an edit that is encrypted once more;

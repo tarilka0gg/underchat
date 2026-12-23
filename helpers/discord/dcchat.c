@@ -73,7 +73,7 @@ static void mput(map *m, const char *k, void *v) {
 /* ---- state ---- */
 
 /* tag: the @username; friend: on the friends list */
-typedef struct { char id[24]; char *name, *avatar, *tag; int friend, bot; } user;
+typedef struct { char id[24]; char *name, *avatar, *tag; int friend, bot, blocked; } user;
 typedef struct {
     char id[24], owner[24];
     char *name, *icon, *description;
@@ -81,6 +81,7 @@ typedef struct {
     map role_names; /* role id → name */
     char **my;      /* my roles here */
     int nmy, my_known;
+    int level; /* what its owner set: 0 all messages, 1 mentions */
 } guild;
 typedef struct {
     char id[24], recipient[24], parent[24], cat[24];
@@ -93,11 +94,16 @@ typedef struct {
     uint64_t last, read;
 } chan;
 typedef struct { uint64_t read; int mentions; } readst;
+/* the user's notification settings of a server ("" = DMs) or a channel.
+ * level: 0 all, 1 mentions, 2 nothing, 3 as the one above it. */
+typedef struct { int muted, level, no_everyone, no_roles; long long until; unsigned gen; } nset;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static map users, guilds, chans, reads, by_recipient, emoji_names, fetching;
 /* server categories: id → position (int*) */
 static map catpos;
+static map gsets, csets; /* nset by server and by channel or category */
+static int dnd;          /* do not disturb is on */
 /* "guild/user" ("/user" in DMs) → where they are in voice and how */
 typedef struct { char chan[24], user[24]; int mic_off, sound_off, streaming, camera; } vstate;
 static map voice_of;
@@ -1911,6 +1917,8 @@ static void parse_guild(yyjson_val *g, yyjson_val *members) {
     sset(&x->icon, icon);
     const char *desc = get(g, "description") ? uc_str(g, "description") : uc_str(props, "description");
     sset(&x->description, desc);
+    yyjson_val *lv = get(g, "default_message_notifications") ? get(g, "default_message_notifications") : get(props, "default_message_notifications");
+    if (yyjson_is_int(lv)) x->level = (int)yyjson_get_int(lv);
     const char *owner = uc_str(g, "owner_id") ? uc_str(g, "owner_id") : uc_str(props, "owner_id");
     if (owner) snprintf(x->owner, sizeof x->owner, "%s", owner);
     size_t i, n;
@@ -1991,6 +1999,78 @@ static void emit_presence(const char *uid, const char *status) {
     uc_emit("presence", "user", c ? c->id : uid, "state", state, "was", "0", NULL);
 }
 
+static nset *put_nset(map *m, const char *id, yyjson_val *v) {
+    nset *s = mget(m, id);
+    if (!s) mput(m, id, s = calloc(1, sizeof *s));
+    s->muted = yyjson_get_bool(get(v, "muted"));
+    s->until = iso_time(uc_str(get(v, "mute_config"), "end_time"));
+    s->level = yyjson_is_int(get(v, "message_notifications")) ? (int)yyjson_get_int(get(v, "message_notifications")) : 3;
+    return s;
+}
+
+/* One server's (or the DMs') settings, whole. With mu held. */
+static void note_settings(yyjson_val *v) {
+    const char *gid = uc_str(v, "guild_id") ? uc_str(v, "guild_id") : "";
+    nset *g = put_nset(&gsets, gid, v);
+    g->no_everyone = yyjson_get_bool(get(v, "suppress_everyone"));
+    g->no_roles = yyjson_get_bool(get(v, "suppress_roles"));
+    /* a channel not named any more has none of its own: its gen is old */
+    static unsigned gen;
+    g->gen = ++gen;
+    size_t i, n;
+    yyjson_val *x;
+    yyjson_arr_foreach(get(v, "channel_overrides"), i, n, x)
+        if (uc_str(x, "channel_id")) put_nset(&csets, uc_str(x, "channel_id"), x)->gen = gen;
+}
+
+static void note_sessions(yyjson_val *arr) {
+    size_t i, n;
+    yyjson_val *x;
+    dnd = 0;
+    yyjson_arr_foreach(arr, i, n, x)
+        if (uc_str(x, "status") && !strcmp(uc_str(x, "status"), "dnd")) dnd = 1;
+}
+
+static int is_muted(const nset *s) { return s && s->muted && (!s->until || s->until > (long long)time(NULL)); }
+
+/* Whether the user's Discord settings let a new message notify. With mu held. */
+static int notifies(yyjson_val *m, chan *c) {
+    const char *uid = uc_str(get(m, "author"), "id");
+    if (dnd || !c || !uid || !strcmp(uid, me)) return 0;
+    if (yyjson_get_int(get(m, "flags")) & (1 << 12)) return 0; /* sent with @silent */
+    user *u = mget(&users, uid);
+    if (u && u->blocked) return 0;
+    int type = (int)yyjson_get_int(get(m, "type"));
+    if (type == 3) return 0; /* a call: that rings */
+    nset *g = mget(&gsets, c->g ? c->g->id : "");
+    /* a thread goes by its channel, a channel by its category */
+    chan *base = *c->parent && mget(&chans, c->parent) ? mget(&chans, c->parent) : c;
+    nset *own[3] = { mget(&csets, c->id), base == c ? NULL : mget(&csets, base->id), *base->cat ? mget(&csets, base->cat) : NULL };
+    int muted = is_muted(g), level = 3;
+    for (int i = 0; i < 3; i++) {
+        if (!own[i] || !g || own[i]->gen != g->gen) continue;
+        muted |= is_muted(own[i]);
+        if (level == 3) level = own[i]->level;
+    }
+    if (!c->g) return !muted;
+    if (type != 0 && type != 19 && type != 20 && type != 23) return 0; /* joined, boosted, pinned */
+    if (level == 3 && g) level = g->level;
+    if (level == 3) level = c->g->level;
+    if (level == 2) return 0;
+    int to_me = 0;
+    size_t i, n;
+    yyjson_val *x;
+    yyjson_arr_foreach(get(m, "mentions"), i, n, x)
+        if (uc_str(x, "id") && !strcmp(uc_str(x, "id"), me)) to_me = 1;
+    if (yyjson_get_bool(get(m, "mention_everyone")) && !(g && g->no_everyone)) to_me = 1;
+    if (!(g && g->no_roles))
+        yyjson_arr_foreach(get(m, "mention_roles"), i, n, x)
+            for (int k = 0; k < c->g->nmy; k++)
+                if (yyjson_is_str(x) && !strcmp(yyjson_get_str(x), c->g->my[k])) to_me = 1;
+    /* every message of a thread only reaches those in it, which isn't known here */
+    return to_me || (level == 0 && !muted && base == c);
+}
+
 static void on_ready(yyjson_val *d) {
     pthread_mutex_lock(&mu);
     const char *mid = uc_str(get(d, "user"), "id");
@@ -2003,7 +2083,12 @@ static void on_ready(yyjson_val *d) {
         /* (the person whole, or their id with the person in `users`) */
         user *u = get(x, "user") ? note_user(get(x, "user")) : mget(&users, uc_str(x, "id"));
         if (u) u->friend = yyjson_get_int(get(x, "type")) == 1;
+        if (u) u->blocked = yyjson_get_int(get(x, "type")) == 2;
     }
+    yyjson_val *us = get(d, "user_guild_settings");
+    if (yyjson_is_obj(us)) us = get(us, "entries");
+    yyjson_arr_foreach(us, i, n, x) note_settings(x);
+    note_sessions(get(d, "sessions"));
     note_reads(get(d, "read_state"));
     yyjson_arr_foreach(get(d, "private_channels"), i, n, x) note_chan(x, NULL);
     yyjson_val *merged = get(d, "merged_members");
@@ -2046,6 +2131,7 @@ static void on_message_create(yyjson_val *m) {
             yyjson_arr_foreach(get(m, "mentions"), i, n, x)
                 if (uc_str(x, "id") && !strcmp(uc_str(x, "id"), me)) c->mentions++;
         }
+        if (notifies(m, c)) yyjson_mut_obj_add_str(d, yyjson_mut_doc_get_root(d), "notify", "text");
         emit_chat(c, d);
         emit_guild(c->g);
     }
@@ -2114,6 +2200,14 @@ static void dispatch(const char *t, yyjson_val *d) {
         pthread_mutex_lock(&mu);
         chan *c = note_chan(d, uc_str(d, "guild_id") ? mget(&guilds, uc_str(d, "guild_id")) : NULL);
         if (c) emit_chat(c, NULL);
+        pthread_mutex_unlock(&mu);
+    } else if (!strcmp(t, "USER_GUILD_SETTINGS_UPDATE")) {
+        pthread_mutex_lock(&mu);
+        note_settings(d);
+        pthread_mutex_unlock(&mu);
+    } else if (!strcmp(t, "SESSIONS_REPLACE")) {
+        pthread_mutex_lock(&mu);
+        note_sessions(d);
         pthread_mutex_unlock(&mu);
     } else if (!strcmp(t, "MESSAGE_CREATE")) {
         on_message_create(d);

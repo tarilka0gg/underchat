@@ -14,6 +14,7 @@ mod letters;
 mod login;
 mod look;
 mod model;
+mod notify;
 mod pics;
 mod player;
 mod probe;
@@ -602,6 +603,9 @@ struct App {
     call: Option<Call>,
     /// Ring the terminal's bell with the next frame.
     bell: bool,
+    notes: notify::Notifier,
+    /// What the hub was last told is looked at here: account, chat, keyboard.
+    looking: Option<(String, String, bool)>,
     /// The call's video frame files, read: by path.
     feeds: HashMap<String, Feed>,
     /// How far up the open chat's history can scroll (lines), from the last
@@ -675,6 +679,8 @@ struct App {
 
 /// How long a word in the bottom line stays, "typing…" without a new sign of
 /// it, and between two givings-back of freed memory.
+/// What a call's notification is known by, in place of a chat.
+const CALL_NOTE: &str = "call";
 const STATUS_TIME: Duration = Duration::from_secs(8);
 const ACTION_TIME: Duration = Duration::from_secs(6);
 const TRIM_TIME: Duration = Duration::from_secs(30);
@@ -689,6 +695,11 @@ impl App {
         cell: (u16, u16),
     ) -> App {
         let screen = if accounts.is_empty() { Screen::Accounts(0, false) } else { Screen::Chats };
+        let to = tx.clone();
+        let notes = notify::Notifier::new(move |(account, chat)| {
+            let _ = to.send(Event { account, body: Some(json!({ "ev": "notify_clicked", "chat": chat })) });
+            wake::wake();
+        });
         App {
             chats: Vec::new(),
             unsorted: None,
@@ -740,6 +751,8 @@ impl App {
             confirm_leave: None,
             call: None,
             bell: false,
+            notes,
+            looking: None,
             feeds: HashMap::new(),
             hist_max: usize::MAX,
             call_view: false,
@@ -1765,6 +1778,7 @@ impl App {
             match hub::Hub::connect(self.tx.clone()) {
                 Ok(h) => {
                     self.hub = h;
+                    self.looking = None;
                     self.forget_files(None);
                     let ids: Vec<String> = self.accounts.iter().map(|a| a.id.clone()).collect();
                     for id in ids {
@@ -1817,6 +1831,8 @@ impl App {
             Some("auth") => self.on_auth(&id, &body),
             Some("chat") => self.on_chat(&id, &body),
             Some("message") => self.on_message(&id, &body),
+            Some("notify") => self.on_notify(&id, &body["of"]),
+            Some("notify_clicked") => self.open_noted(&id, body["chat"].as_str().unwrap_or("")),
             Some("history_done") => self.on_history_done(&id, &body),
             Some("stickers") => {
                 let section = body["section"].as_str().unwrap_or("").to_string();
@@ -1917,6 +1933,9 @@ impl App {
             }
             Some("call") => {
                 let state = body["state"].as_str().unwrap_or("").to_string();
+                if state != "ringing" {
+                    self.notes.close(&(id.clone(), CALL_NOTE.into()));
+                }
                 let who = body["who"].as_str().filter(|w| !w.is_empty()).unwrap_or("someone").to_string();
                 if matches!(state.as_str(), "ended" | "failed") {
                     if self.call.as_ref().is_some_and(|c| c.id == body["call"].as_str().unwrap_or("")) || self.call.is_none() {
@@ -2340,6 +2359,15 @@ impl App {
             Key::Char('A') => self.next_account(),
             Key::Char('X') => self.ask_leave(),
             Key::Char('C') => self.swap_sections(),
+            Key::Char('n') => {
+                self.config.notify = self.config.notify.next();
+                self.config.save();
+                self.say(match self.config.notify {
+                    config::Notify::Text => "notifications: who wrote and what",
+                    config::Notify::Name => "notifications: who wrote, not what",
+                    config::Notify::Off => "notifications: off",
+                });
+            }
             Key::Up | Key::Char('k') => self.pick(self.sel.saturating_sub(1)),
             Key::Down | Key::Char('j') => self.pick((self.sel + 1).min(n.saturating_sub(1))),
             Key::Char('g') | Key::Home => self.pick(0),
@@ -4338,6 +4366,10 @@ impl App {
             }
         };
         let c = &mut self.chats[ci];
+        // read here, in another window or on the phone
+        if c.unread > 0 && body["unread"].as_u64().unwrap_or(0) == 0 {
+            self.notes.close(&(account.to_string(), id.to_string()));
+        }
         c.title = body["title"].as_str().unwrap_or("").to_string();
         c.order = body["order"].as_i64().unwrap_or(0);
         c.unread = body["unread"].as_u64().unwrap_or(0) as u32;
@@ -4349,6 +4381,85 @@ impl App {
         c.channel = body["channel"].as_bool().unwrap_or(false);
         c.voice = body["voice"].as_bool().unwrap_or(false);
         c.guest = false;
+    }
+
+    /// A new message or a call the hub picked this window to tell of.
+    fn on_notify(&mut self, account: &str, of: &Value) {
+        // (as saved: another window may have changed it)
+        let how = config::Config::load().notify;
+        if how == config::Notify::Off {
+            return;
+        }
+        let s = |k: &str| of[k].as_str().unwrap_or("");
+        let ci = self.find_chat(account, s("chat"));
+        let photo = ci.and_then(|c| self.chats[c].photo.clone()).and_then(|f| self.file_path(account, &f));
+        if s("ev") == "call" {
+            let who = ci.map_or_else(|| s("who").to_string(), |c| self.full_title(c));
+            self.notes.call((account.into(), CALL_NOTE.into()), &who, photo);
+            return;
+        }
+        let from = s("from");
+        let title = ci.map(|c| self.full_title(c)).filter(|t| !t.is_empty()).unwrap_or_else(|| from.to_string());
+        let mut text = if how == config::Notify::Text && s("notify") == "text" { s("text").to_string() } else { "new message".into() };
+        if text.trim().is_empty() {
+            text = match (&of["poll"]["question"], &of["media"]["kind"]) {
+                (Value::String(q), _) => format!("📊 {q}"),
+                (_, Value::String(k)) => format!("[{k}]"),
+                _ => "new message".into(),
+            };
+        }
+        // (in a chat with one person the title says who)
+        let line = if from.is_empty() || from == title { text } else { format!("{from}: {text}") };
+        if !self.notes.message((account.into(), s("chat").into()), &title, &line, photo) {
+            // no notification service: at least the terminal's bell
+            self.bell = true;
+        }
+    }
+
+    /// A notification was clicked: its chat, in front.
+    fn open_noted(&mut self, account: &str, chat: &str) {
+        notify::raise();
+        if chat == CALL_NOTE {
+            self.call_view = self.call.is_some();
+            return;
+        }
+        let Some(c) = self.find_chat(account, chat) else { return };
+        if matches!(self.screen, Screen::Login(_)) {
+            return;
+        }
+        self.screen = Screen::Chats;
+        (self.viewer, self.picker, self.help, self.find, self.msel) = (None, None, None, None, None);
+        self.call_view = false;
+        let c = &self.chats[c];
+        let hit = look::Hit {
+            account: account.into(),
+            net: c.net,
+            kind: look::Kind::Group,
+            chat: chat.into(),
+            user: String::new(),
+            title: c.title.clone(),
+            sub: String::new(),
+            photo: c.photo.clone(),
+            channel: c.channel,
+            msg: None,
+        };
+        self.open_hit(hit);
+    }
+
+    /// Tells the hub what is looked at here, when that changed; what is
+    /// looked at needs no notification any more.
+    fn tell_looking(&mut self) {
+        let open = (self.focus != Focus::List && matches!(self.screen, Screen::Chats) && !self.in_part()).then(|| self.current()).flatten();
+        let (account, chat) = open.map_or_else(Default::default, |c| (self.chats[c].account.clone(), self.chats[c].id.clone()));
+        let now = (account, chat, self.focused);
+        if self.looking.as_ref() == Some(&now) {
+            return;
+        }
+        self.hub.looking(&now.0, &now.1, now.2);
+        if now.2 {
+            self.notes.close(&(now.0.clone(), now.1.clone()));
+        }
+        self.looking = Some(now);
     }
 
     fn on_message(&mut self, account: &str, body: &Value) {
@@ -6042,6 +6153,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("a", "accounts: add, log in, log out"),
             ("A", "the next account (the list shows one account at a time)"),
             ("C", "channels and servers above or below people and groups"),
+            ("n", "desktop notifications: who wrote and what / only who / off (chats muted on their network stay quiet)"),
             ("space", "show or hide a group's topics / a channel's threads (enter on a ▸ forum too)"),
             ("c", "voice call the picked person (Telegram) or DM (Discord), join a 🔊 voice channel; answers a ringing call"),
             ("x / M", "hang up or turn a call down / microphone off and on"),
@@ -6364,7 +6476,7 @@ fn main() -> io::Result<()> {
         return hub::serve();
     }
     if std::env::args().nth(1).as_deref() == Some("--mcp") {
-        std::process::exit(cli::mcp());
+        std::process::exit(cli::mcp(std::env::args().any(|a| a == "--push")));
     }
     // reading and sending from scripts, without the window
     if matches!(std::env::args().nth(1).as_deref(), Some("--cli" | "cli")) {
@@ -6506,6 +6618,7 @@ fn main() -> io::Result<()> {
         if dirty {
             app.follow_chat();
             app.read_open();
+            app.tell_looking();
         }
         if app.pics.collect() {
             dirty = true;

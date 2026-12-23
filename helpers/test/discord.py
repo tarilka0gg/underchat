@@ -153,6 +153,39 @@ def check(helper, idle):
         ask(cmd="send_file", chat="5", path=__file__, caption="a file", id="3:d")
         until(lambda: any(e["for"] == "3:d" for e in got_ev("sent")))
         assert sent[-2:] == ["with an id", "a file"], sent
+        # which new messages notify, by the user's settings
+        num = [5000]
+
+        def notes(channel, author="2", **more):
+            num[0] += 1
+            mid = str(num[0])
+            event("MESSAGE_CREATE", {"id": mid, "channel_id": channel, "content": "x", "type": 0, "author": {"id": author, "username": "u"}, **more})
+            until(lambda: any(e["id"] == mid for e in got_ev("message")))
+            return "notify" in next(e for e in got_ev("message") if e["id"] == mid)
+
+        me = {"mentions": [{"id": "1", "username": "me"}]}
+        settings = lambda guild, **s: event("USER_GUILD_SETTINGS_UPDATE", {"guild_id": guild, "message_notifications": 3, "muted": False, "channel_overrides": [], **s})
+        assert notes("5") and notes("21") and not notes("5", author="1") and not notes("5", flags=1 << 12) and not notes("5", type=3) and not notes("21", type=7)
+        settings("20", message_notifications=1)
+        assert not notes("21") and notes("21", **me) and notes("21", mention_everyone=True)
+        settings("20", message_notifications=0, muted=True, suppress_everyone=True)
+        assert not notes("21") and notes("21", **me) and not notes("21", mention_everyone=True)
+        settings("20", channel_overrides=[{"channel_id": "21", "muted": True, "message_notifications": 2}])
+        assert not notes("21", **me)
+        settings("20")  # a channel not named any more has none of its own
+        assert notes("21")
+        mute = lambda until: settings(None, channel_overrides=[{"channel_id": "5", "muted": True, "message_notifications": 3, "mute_config": {"end_time": until}}])
+        mute("2020-01-01T00:00:00.000000+00:00")
+        assert notes("5")
+        mute("2999-01-01T00:00:00.000000+00:00")
+        assert not notes("5")
+        mute(None)
+        assert not notes("5")
+        settings(None)
+        event("SESSIONS_REPLACE", [{"session_id": "a", "status": "dnd"}])
+        assert not notes("5") and not notes("21", **me)
+        event("SESSIONS_REPLACE", [{"session_id": "a", "status": "online"}])
+        assert notes("5")
         # waiting costs nothing, and stopping is still quick
         ticks = lambda: sum(int(open(f"/proc/{p.pid}/task/{t}/status").read().split("voluntary_ctxt_switches:")[1].split()[0]) for t in os.listdir(f"/proc/{p.pid}/task"))
         time.sleep(0.5)

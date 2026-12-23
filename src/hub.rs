@@ -13,11 +13,17 @@
 //!   this window alone.
 //! - `{"op":"linger","seconds"}`: stay that long after this window (a script,
 //!   that may be back soon) before leaving.
+//! - `{"op":"looking","account","chat","focused"}`: what is open in this window
+//!   ("" = nothing) and whether it has the keyboard, for notifications: only
+//!   windows that say so get them.
 //! - `{"op":"stop","account"}`: stop the helper (log out, account removed, relogin).
 //!
 //! Hub → window: `{"account","ev":{…}}` for every helper event, and
 //! `{"account","exit":true}` when a helper stops; with `"again":<seconds>`
 //! when it is started again after that (it crashed).
+//!
+//! A message or call the user should hear of goes once more, as `notify`, to
+//! one window: the one used last. It shows the notification.
 //!
 //! The hub leaves a few seconds after its last window, taking the helpers along.
 
@@ -130,6 +136,11 @@ impl Hub {
     /// Ask the hub to stay up for a while after this window left.
     pub fn linger(&self, seconds: u64) {
         self.write(json!({ "op": "linger", "seconds": seconds }));
+    }
+
+    /// What the user has open here, and whether this window has the keyboard.
+    pub fn looking(&self, account: &str, chat: &str, focused: bool) {
+        self.write(json!({ "op": "looking", "account": account, "chat": chat, "focused": focused }));
     }
 
     pub fn stop(&self, account: &str) {
@@ -284,6 +295,37 @@ impl Window {
         }
         let _ = self.lines.send(line.clone());
     }
+}
+
+/// What a window said it shows (`looking`).
+struct Looking {
+    account: String,
+    chat: String,
+    focused: bool,
+    /// Higher = had the keyboard later.
+    turn: u64,
+}
+
+/// Messages that came while the computer slept or was offline are not news
+/// any more after this long (seconds): the phone told of them.
+const NEWS: u64 = 300;
+
+/// The window that shows a notification for this event: the one used last,
+/// none when the event isn't for one or the user is looking at it already.
+fn told(ev: &Value, account: &str, looking: &HashMap<usize, Looking>, now: u64) -> Option<usize> {
+    match ev["ev"].as_str()? {
+        "message" => {
+            let old = ev["time"].as_u64().unwrap_or(0) + NEWS < now;
+            let seen = |l: &Looking| l.focused && l.account == account && Some(l.chat.as_str()) == ev["chat"].as_str();
+            if !ev["notify"].is_string() || old || looking.values().any(seen) {
+                return None;
+            }
+        }
+        // (a window with the keyboard shows the call itself)
+        "call" if ev["state"] == "ringing" && ev["incoming"] == true && !looking.values().any(|l| l.focused) => {}
+        _ => return None,
+    }
+    looking.iter().max_by_key(|(_, l)| (l.focused, l.turn)).map(|(n, _)| *n)
 }
 
 /// A command's `id` goes to the helper with the window's number before it, so
@@ -504,6 +546,8 @@ pub fn serve() -> std::io::Result<()> {
     let mut running: HashMap<String, Running> = HashMap::new();
     let mut alone_since = Some(Instant::now());
     let mut runs = 0u64;
+    let mut looking: HashMap<usize, Looking> = HashMap::new();
+    let mut turns = 0u64;
     let mut retired = false;
     let mut linger = LINGER;
     let spawn = |account: &str, run: u64, net: Net, dir: &std::path::Path, start: &Value| {
@@ -555,6 +599,7 @@ pub fn serve() -> std::io::Result<()> {
             }
             Msg::Left(n) => {
                 windows.remove(&n);
+                looking.remove(&n);
                 if windows.is_empty() {
                     alone_since = Some(Instant::now());
                 }
@@ -598,6 +643,12 @@ pub fn serve() -> std::io::Result<()> {
                         }
                     }
                     Some("linger") => linger = Duration::from_secs(v["seconds"].as_u64().unwrap_or(0).clamp(LINGER.as_secs(), 600)),
+                    Some("looking") => {
+                        let focused = v["focused"] == true;
+                        turns += 1;
+                        let turn = if focused { turns } else { looking.get(&n).map_or(0, |l| l.turn) };
+                        looking.insert(n, Looking { account, chat: v["chat"].as_str().unwrap_or("").into(), focused, turn });
+                    }
                     Some("stop") => {
                         // dropping the helper closes it
                         running.remove(&account);
@@ -636,6 +687,12 @@ pub fn serve() -> std::io::Result<()> {
                 };
                 let line = line_of(&line);
                 windows.values().for_each(|w| w.send(&line));
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                if let Some(body) = &ev.body
+                    && let Some(w) = told(body, &account, &looking, now).and_then(|n| windows.get(&n))
+                {
+                    w.send(&line_of(&json!({ "account": account, "ev": { "ev": "notify", "of": body } })));
+                }
             }
         }
     }
@@ -667,6 +724,27 @@ mod tests {
         assert_eq!(r[1]["unread"], 2);
         assert_eq!(r[1]["last"]["text"], "new");
         assert!(r[1]["last"].get("chat").is_none());
+    }
+
+    #[test]
+    fn one_window_tells_of_a_message() {
+        let see = |account: &str, chat: &str, focused, turn| Looking { account: account.into(), chat: chat.into(), focused, turn };
+        let m = json!({"ev":"message","chat":"5","time":1000,"notify":"text"});
+        // no window (only agents): nobody
+        assert_eq!(told(&m, "a", &HashMap::new(), 1000), None);
+        let mut l = HashMap::from([(1, see("a", "4", false, 7)), (2, see("a", "5", false, 3))]);
+        assert_eq!(told(&m, "a", &l, 1000), Some(1));
+        assert_eq!(told(&m, "a", &l, 1000 + NEWS + 1), None);
+        assert_eq!(told(&json!({"ev":"message","chat":"5","time":1000}), "a", &l, 1000), None);
+        // open in the window with the keyboard: seen; the same number in another account isn't
+        l.insert(2, see("a", "5", true, 8));
+        assert_eq!(told(&m, "a", &l, 1000), None);
+        assert_eq!(told(&m, "b", &l, 1000), Some(2));
+        let ring = json!({"ev":"call","state":"ringing","incoming":true});
+        assert_eq!(told(&ring, "a", &l, 1000), None);
+        l.insert(2, see("a", "5", false, 8));
+        assert_eq!(told(&ring, "a", &l, 1000), Some(2));
+        assert_eq!(told(&json!({"ev":"call","state":"active","incoming":true}), "a", &l, 1000), None);
     }
 
     #[test]

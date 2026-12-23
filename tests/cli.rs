@@ -366,3 +366,105 @@ fn over_mcp() {
     drop(to);
     assert!(child.wait().unwrap().success());
 }
+
+/// `chat --mcp`, asked over its pipes.
+struct Agent {
+    child: std::process::Child,
+    from: BufReader<std::process::ChildStdout>,
+}
+
+impl Agent {
+    fn new(r: &Rig, more: &[&str]) -> Agent {
+        let mut c = Command::new(r.dir.join("bin/chat"));
+        c.arg("--mcp").args(more).env("XDG_CONFIG_HOME", r.dir.join("cfg")).env("XDG_DATA_HOME", r.dir.join("data")).env("TZ", "UTC");
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let from = BufReader::new(child.stdout.take().unwrap());
+        Agent { child, from }
+    }
+
+    fn next(&mut self) -> Value {
+        let mut l = String::new();
+        self.from.read_line(&mut l).unwrap();
+        serde_json::from_str(&l).unwrap()
+    }
+
+    fn ask(&mut self, method: &str, params: Value) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+    }
+
+    fn call(&mut self, args: &[&str]) -> String {
+        let tool = if args[0] == "send" { "chat_send" } else { "chat_read" };
+        self.ask("tools/call", json!({"name": tool, "arguments": {"args": args}}));
+        self.next()["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn an_agent_is_told_of_the_chats_it_follows() {
+    let r = Rig::new();
+    let mut a = Agent::new(&r, &[]);
+    assert!(a.call(&["follow", "tg", "5"]).starts_with("following 5"));
+    // (they come with whichever answer is next)
+    let poke = |a: &mut Agent, chat: &str, n: &str| {
+        let sent = a.call(&["send", "tg", chat, &format!("poke {n}")]);
+        std::thread::sleep(Duration::from_millis(300));
+        sent + &a.call(&["accounts"])
+    };
+    let told = poke(&mut a, "5", "300");
+    assert!(told.contains("Ann (5) Ann 300: poked 300") && !told.contains("301"), "{told}");
+    // once
+    assert!(!a.call(&["accounts"]).contains("poked"));
+    // what watch gives isn't told again
+    let sent = a.call(&["send", "tg", "5", "poke 310"]);
+    let seen = a.call(&["watch", "tg", "5", "--seconds", "5"]);
+    let later = a.call(&["accounts"]);
+    assert!(!later.contains("poked"), "{later}");
+    assert!(sent.contains("poked 310") || seen.contains("poked 310"), "{sent} | {seen}");
+    // the hub went away (an install): it goes on with the new one
+    let hub = std::fs::read_dir("/proc").unwrap().flatten().find(|p| {
+        std::fs::read_link(p.path().join("exe")).is_ok_and(|e| e == r.dir.join("bin/chat"))
+            && std::fs::read(p.path().join("cmdline")).is_ok_and(|c| c.ends_with(b"--hub\0"))
+    });
+    Command::new("kill").arg(hub.unwrap().file_name()).status().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let told = poke(&mut a, "5", "320");
+    assert!(told.contains("poked 320"), "{told}");
+    // hidden or not followed any more: nothing
+    r.policy("hide_chats = 5\n");
+    assert!(!poke(&mut a, "-100", "330").contains("poked"));
+    r.policy("");
+    a.call(&["unfollow", "tg"]);
+    assert!(!poke(&mut a, "5", "340").contains("poked"));
+}
+
+#[test]
+fn followed_messages_are_pushed() {
+    let r = Rig::new();
+    let mut a = Agent::new(&r, &["--push"]);
+    a.ask("initialize", json!({}));
+    assert!(a.next()["result"]["capabilities"]["experimental"]["claude/channel"].is_object());
+    a.call(&["follow", "tg", "5"]);
+    r.lines(&["send", "tg", "5", "poke 400"]);
+    let m = a.next();
+    assert_eq!((m["method"].as_str(), m["params"]["meta"]["messages"].as_str()), (Some("notifications/claude/channel"), Some("1")), "{m}");
+    assert!(m["params"]["content"].as_str().unwrap().contains("poked 400") && m.get("id").is_none());
+}
+
+#[test]
+fn watching_from_a_message_on() {
+    let r = Rig::new();
+    // 250 is ours
+    assert_eq!(ids(&r.json(&["watch", "tg", "5", "--after", "246", "--json"])), ["247", "248", "249"]);
+    let t = std::time::Instant::now();
+    assert!(r.lines(&["watch", "tg", "5", "--after", "249", "--seconds", "1"]).is_empty() && t.elapsed() >= Duration::from_secs(1));
+    assert!(err(&r.run(&["watch", "tg", "5", "--after", "9"])).contains("history --since"));
+    assert_eq!(r.run(&["watch", "tg", "--after", "9"]).status.code(), Some(2));
+    assert_eq!(r.run(&["follow", "tg", "5"]).status.code(), Some(2));
+}

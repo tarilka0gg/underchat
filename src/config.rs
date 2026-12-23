@@ -39,6 +39,33 @@ impl Voice {
     }
 }
 
+/// What a desktop notification of a new message says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notify {
+    Off,
+    /// who wrote, not what
+    Name,
+    Text,
+}
+
+impl Notify {
+    pub fn name(self) -> &'static str {
+        match self {
+            Notify::Off => "off",
+            Notify::Name => "name",
+            Notify::Text => "on",
+        }
+    }
+
+    pub fn next(self) -> Notify {
+        match self {
+            Notify::Text => Notify::Name,
+            Notify::Name => Notify::Off,
+            Notify::Off => Notify::Text,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub style: Style,
@@ -56,6 +83,8 @@ pub struct Config {
     pub call_output: Option<String>,
     /// What is taken out of the microphone in calls.
     pub call_voice: Voice,
+    /// Desktop notifications (`n` in the list).
+    pub notify: Notify,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +127,7 @@ impl Default for Config {
             call_input: None,
             call_output: None,
             call_voice: Voice::Noise,
+            notify: Notify::Text,
         }
     }
 }
@@ -140,6 +170,7 @@ impl Config {
                 ("call_output", v) => c.call_output = (!v.is_empty() && v != "default").then(|| v.to_string()),
                 ("call_noise_removal", "off") => c.call_voice = Voice::Off,
                 ("call_noise_removal", "mine") => c.call_voice = Voice::Mine,
+                ("notifications", v) => c.notify = [Notify::Off, Notify::Name].into_iter().find(|n| n.name() == v).unwrap_or(Notify::Text),
                 ("account", v) => c.account = (!v.is_empty() && v != "all").then(|| v.to_string()),
                 ("layout", v) => c.layout = [Layout::All, Layout::Info, Layout::One].into_iter().find(|l| l.name() == v).unwrap_or(c.layout),
                 _ => {}
@@ -155,7 +186,7 @@ impl Config {
 
     fn save_to_string(&self) -> String {
         format!(
-            "# underchat settings\n# pictures: over-mini, edge-mini, mini or image (g/G)\nstyle = {}\n# mini ASCII this many times finer than the terminal grid (z)\nscale = {}\n# the picture, dimmed, between the letter rows instead of black: on or off (b)\nfill = {}\n# an open chat: all (list, chat, info), info (chat and info) or one (the chat alone) (w)\nlayout = {}\n# the account the chat list shows (A)\naccount = {}\n# channels and servers: above or below people and groups (C)\nchannels = {}\n# calls: the microphone and the output (default, or a device from the call view's i / o)\ncall_microphone = {}\ncall_output = {}\n# take the noise out of the microphone: on, off, or mine (other people too) (n in the call view)\ncall_noise_removal = {}\n",
+            "# underchat settings\n# pictures: over-mini, edge-mini, mini or image (g/G)\nstyle = {}\n# mini ASCII this many times finer than the terminal grid (z)\nscale = {}\n# the picture, dimmed, between the letter rows instead of black: on or off (b)\nfill = {}\n# an open chat: all (list, chat, info), info (chat and info) or one (the chat alone) (w)\nlayout = {}\n# the account the chat list shows (A)\naccount = {}\n# channels and servers: above or below people and groups (C)\nchannels = {}\n# calls: the microphone and the output (default, or a device from the call view's i / o)\ncall_microphone = {}\ncall_output = {}\n# take the noise out of the microphone: on, off, or mine (other people too) (n in the call view)\ncall_noise_removal = {}\n# desktop notifications: on, name (who wrote, not what) or off (n in the list)\nnotifications = {}\n",
             self.style.name(),
             self.scale,
             if self.fill { "on" } else { "off" },
@@ -168,7 +199,8 @@ impl Config {
                 Voice::Off => "off",
                 Voice::Noise => "on",
                 Voice::Mine => "mine",
-            }
+            },
+            self.notify.name()
         )
     }
 }
@@ -191,13 +223,18 @@ mod tests {
                 channels_first: true,
                 call_input: None,
                 call_output: None,
-                call_voice: Voice::Noise
+                call_voice: Voice::Noise,
+                notify: Notify::Text
             }
         );
         assert!(!Config::parse("channels = below").channels_first);
         for v in [Voice::Off, Voice::Noise, Voice::Mine] {
             let c = Config { call_voice: v, ..Config::default() };
             assert_eq!(Config::parse(&c.save_to_string()).call_voice, v);
+        }
+        for n in [Notify::Off, Notify::Name, Notify::Text] {
+            let c = Config { notify: n, ..Config::default() };
+            assert_eq!(Config::parse(&c.save_to_string()).notify, n);
         }
         assert_eq!(Config::parse("account = telegram-17").account.as_deref(), Some("telegram-17"));
         assert_eq!(Config::parse("account = all").account, None);

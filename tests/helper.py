@@ -3,6 +3,7 @@
 protocol of docs/PROTOCOL.md on stdin and stdout, and no network."""
 import json
 import sys
+import time
 
 folder = sys.argv[1]
 with open(folder + "/starts", "a") as f:
@@ -97,6 +98,11 @@ for line in sys.stdin:
         if c["text"].startswith("refuse"):
             say("error", text="message not sent: CHAT_WRITE_FORBIDDEN", **to)
             continue
+        if c["text"].startswith("poke"):
+            # someone writes back, in two chats
+            for i, chat in enumerate(("5", "-100")):
+                n = int(c["text"][5:]) + i
+                say("message", chat=chat, id=str(n), text=f"poked {n}", mine=False, time=int(time.time()), notify="text", **{"from": "Ann"})
         m = {"chat": c["chat"], "from": "Me", "mine": True, "text": c["text"], "time": FIRST}
         say("message", id="tmp", status="sending", **m)
         say("message", id="1001", replaces="tmp", status="sent", **m)

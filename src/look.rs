@@ -376,7 +376,7 @@ impl App {
         self.open_hit(h);
     }
 
-    fn open_hit(&mut self, h: Hit) {
+    pub fn open_hit(&mut self, h: Hit) {
         if h.chat.is_empty() {
             if let Some(r) = self.helpers.get_mut(&h.account) {
                 r.send(json!({ "cmd": "open_person", "user": h.user, "id": format!("open:{}", h.user) }));

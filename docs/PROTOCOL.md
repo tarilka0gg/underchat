@@ -347,3 +347,23 @@ next 3 s of speech. Applied at once, and to the next calls.
 `{"ev":"call_voice","what"}`: `loading`, `on`, `learning`, `learned`,
 `no sample`, `slow` (the computer is too busy: `noise` for now, tried again every 5 s) or what went wrong.
 See helpers/common/voice.h.
+
+## v27: notifications (2026-12-23)
+
+A `message` event that just came in carries `"notify":"text"` when the user's
+settings on that network let it notify, or `"notify":"name"` when they also say
+not to show what it says. Without the field it stays quiet: muted, ours, an
+edit, history, in the archive.
+- Telegram: the topic's, the chat's, or its kind's settings; a mention in a
+  muted group still notifies unless that is off too.
+- Discord: the server's, category's and channel's settings, mutes that ran out,
+  @silent, blocked people and "do not disturb" (READY, USER_GUILD_SETTINGS_UPDATE,
+  SESSIONS_REPLACE). In threads only what is to the user.
+- WhatsApp: muted chats, as the phone synced them; a mention or an answer to the
+  user in a muted group notifies.
+
+Between hub and windows: `{"op":"looking","account","chat","focused"}` says what
+a window shows. The hub sends `{"ev":"notify","of":{the message or call}}` to the
+window used last, unless the chat is open in one with the keyboard or the message
+is older than 5 minutes. That window shows it over D-Bus
+(org.freedesktop.Notifications), see src/notify.rs.

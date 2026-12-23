@@ -109,6 +109,20 @@ def main(helper, threads=None):
     assert found == [("person", "7", "Ann", "+380445550123"), ("channel", "-100", "News", "@news · 5 members"), ("bot", "8", "Helper", "")], found
     assert [(e["in"], e["chat_title"]) for e in got if e["ev"] == "message"] == [("messages", "C5")], got
     assert [e["for"] for e in got if e["ev"] == "find_done"] == ["3:find3"], got
+    # which new messages notify: the chat's own settings, else its kind's
+    forever = 2**31 - 1
+    own = lambda **s: {"use_default_mute_for": "mute_for" not in s, "use_default_show_preview": "show_preview" not in s, "use_default_disable_mention_notifications": "disable_mention_notifications" not in s, **s}
+    place = [{"list": {"@type": "chatListMain"}, "order": "7"}]
+    group = lambda i, listed=True, channel=False, **s: {"@type": "updateNewChat", "chat": {"id": i, "title": f"G{i}", "type": {"@type": "chatTypeSupergroup", "supergroup_id": -i, "is_channel": channel}, "positions": place if listed else [], "notification_settings": own(**s)}}
+    scope = lambda name, mute, preview=True: {"@type": "updateScopeNotificationSettings", "scope": {"@type": f"notificationSettingsScope{name}Chats"}, "notification_settings": {"mute_for": mute, "show_preview": preview}}
+    come = lambda i, **more: {"@type": "updateNewMessage", "message": {**message({"@type": "messageText", "text": {"text": "x"}}), "chat_id": i, "id": 1000 - i, **more}}
+    got = run(helper, [scope("Private", 0, False), scope("Group", forever), scope("Channel", 0), chat(5), chat(6), group(-1), group(-2, mute_for=0), group(-3, mute_for=forever, disable_mention_notifications=True),
+        group(-4, channel=True), group(-5, listed=False, channel=True), {"@type": "updateChatNotificationSettings", "chat_id": 6, "notification_settings": own(mute_for=3600)},
+        come(5), come(5, is_outgoing=True, id=1), come(6), come(-1), come(-1, contains_unread_mention=True, id=2), come(-2), come(-3, contains_unread_mention=True), come(-4), come(-5),
+        {**message({"@type": "messageText", "text": {"text": "x"}}), "@extra": "refetch"}], [])
+    told = [(e["chat"], e.get("notify")) for e in got if e["ev"] == "message"]
+    assert told[:9] == [("5", "name"), ("5", None), ("6", None), ("-1", None), ("-1", "text"), ("-2", "text"), ("-3", None), ("-4", "text"), ("-5", None)], told
+    assert all(n is None for _, n in told[9:]), told
     # commands while the people and chats they look up still arrive
     people = [{"@type": "updateUser", "user": {"id": 100 + i, "first_name": f"User {i}"}} for i in range(3000)]
     both = [u for i, p in enumerate(people) for u in (p, chat(100 + i))]

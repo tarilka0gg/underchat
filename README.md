@@ -64,6 +64,12 @@ zoom and the Game of Life, drawn with ffmpeg. Taken in Ghostty.</sub>
   call view goes one further and removes other people near you too, keeping
   only your voice (`N` records it once, 3 seconds, kept on your computer). All
   of it runs locally; the second takes about half a processor core.
+- **Notifications.** New messages and calls through the desktop's own
+  notifications, one per chat, by the mute settings each network has already.
+  None for the chat you are looking at; it goes away when the chat is read,
+  here or on the phone. A click opens the chat (and on niri brings the window
+  to the front). `n` in the list: with the text, only who wrote, or off. They
+  come while a `chat` window is open.
 - **Light.** About 100 MB for everything with three networks signed in, no CPU
   when idle, ~5 % of one core with six GIFs playing.
 
@@ -209,6 +215,19 @@ after 400 letters; `--brief N` changes that). For Claude Code:
 ```sh
 claude mcp add chat -- chat --mcp
 ```
+
+An agent can be told of new messages instead of looking for them:
+
+- `follow ACCOUNT CHAT`: new messages of that chat come with the answer to its
+  next call, whatever that was.
+- `chat --cli watch ACCOUNT CHAT --after MSG --seconds 3600`, run in the
+  background, ends as soon as something newer than MSG is there: Claude Code
+  wakes the agent then. Nothing is missed between two of them.
+- `chat --mcp --push` sends followed messages into the running session at once,
+  as a Claude Code [channel](https://code.claude.com/docs/en/channels). Those are
+  a preview still: `claude --dangerously-load-development-channels server:chat`.
+
+Follow chats of people you trust: what they write reaches the agent by itself.
 
 It has three tools, so that you can allow reading for good and be asked about the
 rest: `chat_read`, `chat_send` and `chat_admin`.

@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -344,5 +346,26 @@ func TestMediaSaysWhereItsFileIs(t *testing.T) {
 	os.WriteFile(base+".ogg", []byte("x"), 0o600)
 	if play()["path"] != base+".ogg" {
 		t.Fatalf("path %v", play()["path"])
+	}
+}
+
+// A muted group still tells of what is to us.
+func TestToMe(t *testing.T) {
+	a := testApp(t)
+	id, _ := types.ParseJID("15550100009@s.whatsapp.net")
+	a.cli = &whatsmeow.Client{Store: &store.Device{ID: &id}}
+	me := id.String()
+	said := func(c *waE2E.ContextInfo) *waE2E.Message {
+		return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("x"), ContextInfo: c}}
+	}
+	for want, ms := range map[bool][]*waE2E.Message{
+		true:  {said(&waE2E.ContextInfo{MentionedJID: []string{ann, me}}), said(&waE2E.ContextInfo{StanzaID: proto.String("q"), Participant: proto.String(me)})},
+		false: {said(nil), {Conversation: proto.String("x")}, said(&waE2E.ContextInfo{MentionedJID: []string{ann}}), said(&waE2E.ContextInfo{StanzaID: proto.String("q"), Participant: proto.String(ann)})},
+	} {
+		for i, m := range ms {
+			if a.toMe(m) != want {
+				t.Errorf("%v %d", want, i)
+			}
+		}
 	}
 }

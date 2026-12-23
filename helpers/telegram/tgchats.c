@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
@@ -36,7 +37,13 @@ typedef struct {
     bool topics_asked; /* its topics were listed: keep them current */
     int32_t topic;     /* this entry is a topic of chat `id` (0 = a chat) */
     int64_t read_out;  /* our messages up to this id are read by the others */
+    bool own_mute, own_preview, own_mentions; /* set here, not by the kind of chat */
+    int64_t mute_until; /* unix seconds */
+    bool preview, no_mentions;
 } chat_t;
+
+/* what people, groups and channels do unless a chat says otherwise */
+static struct { int64_t mute_until; bool no_preview, no_mentions; } scopes[3];
 
 /* groups and channels by supergroup id, for what `find` says of them */
 typedef struct { int64_t id, members; char *username; } sgroup_t;
@@ -1143,6 +1150,43 @@ static const char *answering;
 /* the message is one `find` came upon: "messages" or "files" */
 static const char *finding;
 
+/* A chat's (or topic's) notification settings; what it leaves to others is
+ * looked up when a message comes, since those change on their own. */
+static void take_notify(chat_t *c, yyjson_val *s) {
+    if (!yyjson_is_obj(s)) return;
+    c->own_mute = !yyjson_get_bool(yyjson_obj_get(s, "use_default_mute_for"));
+    c->mute_until = (int64_t)time(NULL) + int64_of(yyjson_obj_get(s, "mute_for"));
+    c->own_preview = !yyjson_get_bool(yyjson_obj_get(s, "use_default_show_preview"));
+    c->preview = yyjson_get_bool(yyjson_obj_get(s, "show_preview"));
+    c->own_mentions = !yyjson_get_bool(yyjson_obj_get(s, "use_default_disable_mention_notifications"));
+    c->no_mentions = yyjson_get_bool(yyjson_obj_get(s, "disable_mention_notifications"));
+}
+
+/* the message just came in (not history, an edit, or one asked for) */
+static bool just_came;
+
+/* Whether the user's Telegram settings let a new message notify;
+ * *preview: and show what it says. */
+static bool notifies(yyjson_val *msg, bool *preview) {
+    chat_t *c = chat_get(int64_of(yyjson_obj_get(msg, "chat_id")), false);
+    if (!c || yyjson_get_bool(yyjson_obj_get(msg, "is_outgoing"))) return false;
+    /* a group or channel only looked at, or in the archive; (a person's
+     * first message may come before the chat's place in the list) */
+    if (c->kind != 'u' && !c->order) return false;
+    const char *ct = uc_str(yyjson_obj_get(msg, "content"), "@type");
+    if (ct && !strcmp(ct, "messageContactRegistered")) return false;
+    int s = c->kind == 'u' ? 0 : c->channel ? 2 : 1;
+    int32_t topic = msg_topic(msg);
+    chat_t *t = topic ? topic_get(c->id, topic, false) : NULL;
+    if (!t) t = c;
+    int64_t until = t->own_mute ? t->mute_until : c->own_mute ? c->mute_until : scopes[s].mute_until;
+    *preview = t->own_preview ? t->preview : c->own_preview ? c->preview : !scopes[s].no_preview;
+    if (until <= (int64_t)time(NULL)) return true;
+    /* muted: still when it is to us */
+    bool none = t->own_mentions ? t->no_mentions : c->own_mentions ? c->no_mentions : scopes[s].no_mentions;
+    return s == 1 && !none && yyjson_get_bool(yyjson_obj_get(msg, "contains_unread_mention"));
+}
+
 static void emit_message_as(yyjson_val *msg, const char *replaces, bool context) {
     char text[16384], id[32], chat[48];
     content_text(yyjson_obj_get(msg, "content"), text, sizeof text);
@@ -1244,6 +1288,8 @@ static void emit_message_as(yyjson_val *msg, const char *replaces, bool context)
         if (q && *q) yyjson_mut_obj_add_strcpy(d, o, "quote", q);
     }
     if (context) yyjson_mut_obj_add_bool(d, o, "context", true);
+    bool preview = true;
+    if (just_came && notifies(msg, &preview)) yyjson_mut_obj_add_str(d, o, "notify", preview ? "text" : "name");
     uc_emit_doc(d);
 }
 
@@ -1730,7 +1776,20 @@ bool tg_update(const char *t, yyjson_val *o, const char *extra) {
             if (forums[k] == c->kind_id) c->forum = true;
         take_positions(c, yyjson_obj_get(ch, "positions"));
         set_last(c, yyjson_obj_get(ch, "last_message"));
+        take_notify(c, yyjson_obj_get(ch, "notification_settings"));
         emit_chat(c);
+    } else if (!strcmp(t, "updateChatNotificationSettings")) {
+        take_notify(chat_get(int64_of(yyjson_obj_get(o, "chat_id")), true), yyjson_obj_get(o, "notification_settings"));
+    } else if (!strcmp(t, "updateScopeNotificationSettings")) {
+        const char *st = uc_str(yyjson_obj_get(o, "scope"), "@type");
+        yyjson_val *ns = yyjson_obj_get(o, "notification_settings");
+        int s = !st ? -1 : !strcmp(st, "notificationSettingsScopePrivateChats") ? 0 : !strcmp(st, "notificationSettingsScopeGroupChats") ? 1
+              : !strcmp(st, "notificationSettingsScopeChannelChats") ? 2 : -1;
+        if (s >= 0 && ns) {
+            scopes[s].mute_until = (int64_t)time(NULL) + int64_of(yyjson_obj_get(ns, "mute_for"));
+            scopes[s].no_preview = !yyjson_get_bool(yyjson_obj_get(ns, "show_preview"));
+            scopes[s].no_mentions = yyjson_get_bool(yyjson_obj_get(ns, "disable_mention_notifications"));
+        }
     } else if (!strcmp(t, "updateChatTitle")) {
         chat_t *c = chat_get(int64_of(yyjson_obj_get(o, "chat_id")), true);
         set_str(&c->title, uc_str(o, "title"));
@@ -1825,13 +1884,16 @@ bool tg_update(const char *t, yyjson_val *o, const char *extra) {
     } else if (!strcmp(t, "updateForumTopic")) {
         /* read elsewhere */
         chat_t *tc = topic_get(int64_of(yyjson_obj_get(o, "chat_id")), (int32_t)int64_of(yyjson_obj_get(o, "forum_topic_id")), false);
+        if (tc) take_notify(tc, yyjson_obj_get(o, "notification_settings"));
         if (tc && int64_of(yyjson_obj_get(o, "last_read_inbox_message_id")) >= tc->last_id && tc->unread) {
             tc->unread = 0;
             emit_chat(tc);
         }
     } else if (!strcmp(t, "updateNewMessage")) {
         yyjson_val *m = yyjson_obj_get(o, "message");
+        just_came = true;
         if (ready) emit_message(m, NULL);
+        just_came = false;
         /* the topic it went to: newest message, unread */
         int32_t tid = msg_topic(m);
         chat_t *tc = tid ? topic_get(int64_of(yyjson_obj_get(m, "chat_id")), tid, false) : NULL;

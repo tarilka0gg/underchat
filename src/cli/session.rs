@@ -29,6 +29,40 @@ const FRESH: usize = 500;
 /// How long the hub stays after a script (seconds): the next one is fast.
 const LINGER: u64 = 90;
 
+/// The chats an agent follows here, and what came in them that it wasn't told.
+#[derive(Default)]
+pub struct Follow {
+    pub chats: Vec<String>,
+    pub news: Vec<Value>,
+    /// Messages known already, by chat and id: one is told again when it gets
+    /// votes or a link's preview.
+    heard: HashSet<String>,
+    /// The time of the newest one, to go on from after the hub was away.
+    until: i64,
+}
+
+impl Follow {
+    pub fn has(&self, chat: &str) -> bool {
+        self.chats.iter().any(|c| c == chat || chat.split(':').next() == Some(c))
+    }
+
+    fn hear(&mut self, m: &Value) {
+        let news = self.has(str_of(m, "chat")) && m["mine"] != true && m["edited"] != true && time(m) >= self.until - 60;
+        if news && self.heard.insert(format!("{} {}", str_of(m, "chat"), str_of(m, "id"))) {
+            self.until = self.until.max(time(m));
+            self.news.push(m.clone());
+            if self.news.len() > FRESH {
+                self.news.remove(0);
+            }
+        }
+    }
+
+    /// These were given some other way (`watch`).
+    pub fn given(&mut self, got: &[Value]) {
+        self.news.retain(|n| !got.iter().any(|g| g["id"] == n["id"] && g["chat"] == n["chat"]));
+    }
+}
+
 /// One account, over the hub.
 pub struct Session {
     pub account: Account,
@@ -53,6 +87,7 @@ pub struct Session {
     pub names: HashMap<i64, String>,
     /// Messages from before this are not new to `watch`.
     pub since: i64,
+    pub follow: Follow,
     hub: Hub,
 }
 
@@ -81,6 +116,7 @@ impl Session {
             fresh: VecDeque::new(),
             names: HashMap::new(),
             since: super::time::now() - 2,
+            follow: Follow::default(),
             hub,
         };
         let end = Instant::now() + SIGN_IN;
@@ -142,6 +178,9 @@ impl Session {
                 self.files.clear();
             }
             "message" | "bot_update" if ev["for"].is_null() && ev["context"] != true && ev["mine"] != true && ev["edited"] != true => {
+                if ev["ev"] == "message" && time(ev) >= self.since {
+                    self.follow.hear(ev);
+                }
                 self.fresh.push_back(ev.clone());
                 if self.fresh.len() > FRESH {
                     self.fresh.pop_front();
@@ -334,6 +373,29 @@ impl Session {
     /// Takes in what came meanwhile, without waiting.
     pub fn drain(&mut self) -> Res<()> {
         while self.next(Instant::now())?.is_some() {}
+        Ok(())
+    }
+
+    /// Follows a chat from now on.
+    pub fn follow(&mut self, chat: &str) {
+        if self.follow.chats.is_empty() {
+            self.follow.until = super::time::now();
+        }
+        if !self.follow.chats.iter().any(|c| c == chat) {
+            self.follow.chats.push(chat.to_string());
+        }
+    }
+
+    /// Goes on with what an earlier session followed: first what came since.
+    pub fn go_on(&mut self, old: Follow) -> Res<()> {
+        let since = old.until;
+        self.follow = old;
+        for c in self.follow.chats.clone() {
+            // (one that can't be read now is still followed)
+            for m in self.history(&c, PAGE, Some(since), None).unwrap_or_default() {
+                self.follow.hear(&m);
+            }
+        }
         Ok(())
     }
 

@@ -67,7 +67,15 @@ const COMMANDS: &[(&str, bool, &[Cmd])] = &[
             cmd("find", Look, "ACCOUNT TEXT", "", "chats whose title contains TEXT"),
             cmd("history", Look, "ACCOUNT CHAT", "limit since before", "messages, oldest first (the newest 30, or all since TIME)"),
             cmd("search", Look, "ACCOUNT [CHAT] TEXT", "limit", "messages containing TEXT (the newest 30)"),
-            cmd("watch", Look, "ACCOUNT [CHAT]", "seconds", "wait for new messages (up to 60 s), and give them"),
+            cmd(
+                "watch",
+                Look,
+                "ACCOUNT [CHAT]",
+                "seconds after",
+                "wait for new messages (60 s, at most 3600), and give them; --after MSG: also those since MSG",
+            ),
+            cmd("follow", Look, "ACCOUNT CHAT", "", "be told of new messages in CHAT: they come with the answers to later calls"),
+            cmd("unfollow", Look, "ACCOUNT [CHAT]", "", "stop that (all chats of ACCOUNT without CHAT)"),
             cmd(
                 "send",
                 Send,
@@ -174,8 +182,8 @@ const COMMANDS: &[(&str, bool, &[Cmd])] = &[
 
 /// Options with a value, and without.
 const VALUES: &[&str] = &[
-    "limit", "since", "before", "brief", "fields", "seconds", "reply", "file", "at", "buttons", "quiz", "explain", "for", "role", "rights", "tag", "name",
-    "uses", "about", "pick",
+    "limit", "since", "before", "after", "brief", "fields", "seconds", "reply", "file", "at", "buttons", "quiz", "explain", "for", "role", "rights", "tag",
+    "name", "uses", "about", "pick",
 ];
 const SWITCHES: &[&str] = &["json", "compact", "silent", "copy", "multi", "public", "voters", "purge", "approve", "alert"];
 /// How the answer looks: for every command.
@@ -354,7 +362,13 @@ pub struct Ctx {
     notes: Vec<String>,
     /// For an agent: compact and brief unless asked otherwise, and no stdin.
     agent: bool,
+    /// What accounts followed whose session broke, until it is there again,
+    /// and when that was tried last.
+    left: HashMap<String, (session::Follow, Instant)>,
 }
+
+/// So long after it failed, a session that follows chats is tried again.
+const AGAIN: Duration = Duration::from_secs(30);
 
 /// How the lines of an answer look.
 struct Page<'a> {
@@ -370,7 +384,7 @@ struct Page<'a> {
 
 impl Ctx {
     pub fn new(policy: Policy, agent: bool) -> Ctx {
-        Ctx { policy, sessions: HashMap::new(), notes: Vec::new(), agent }
+        Ctx { policy, sessions: HashMap::new(), notes: Vec::new(), agent, left: HashMap::new() }
     }
 
     pub fn take_notes(&mut self) -> Vec<String> {
@@ -393,10 +407,10 @@ impl Ctx {
             return failed(format!("no account {id} (accounts lists them)"));
         }
         // taken out while it works; one that failed on the way is opened anew
-        let kept = self.sessions.remove(&id).and_then(|mut s| s.drain().is_ok().then_some(s));
-        let mut s = match kept {
+        self.drain();
+        let mut s = match self.sessions.remove(&id) {
             Some(s) => s,
-            None => Session::open(&id)?,
+            None => self.open(&id)?,
         };
         if tg && s.account.net != Net::Telegram {
             self.sessions.insert(id, s);
@@ -409,7 +423,72 @@ impl Ctx {
 
     /// Between commands of a session that is kept.
     pub fn idle(&mut self) {
-        self.sessions.retain(|_, s| s.drain().is_ok());
+        self.drain();
+        let due: Vec<String> = self.left.iter().filter(|(_, (_, at))| at.elapsed() > AGAIN).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            if let Ok(s) = self.open(&id) {
+                self.sessions.insert(id, s);
+            }
+        }
+    }
+
+    /// Takes in what came; sessions that broke are dropped, but not what they
+    /// followed.
+    fn drain(&mut self) {
+        let broken: Vec<String> = self.sessions.iter_mut().filter_map(|(id, s)| s.drain().is_err().then(|| id.clone())).collect();
+        for id in broken {
+            if let Some(s) = self.sessions.remove(&id)
+                && !s.follow.chats.is_empty()
+            {
+                // (tried again at the next look: an install replaces the hub)
+                let at = Instant::now().checked_sub(AGAIN).unwrap_or_else(Instant::now);
+                self.left.insert(id, (s.follow, at));
+            }
+        }
+    }
+
+    fn open(&mut self, id: &str) -> Res<Session> {
+        match Session::open(id) {
+            Ok(mut s) => {
+                if let Some((f, _)) = self.left.remove(id) {
+                    s.go_on(f)?;
+                }
+                Ok(s)
+            }
+            Err(e) => {
+                if let Some(l) = self.left.get_mut(id) {
+                    l.1 = Instant::now();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn follows(&self) -> bool {
+        !self.left.is_empty() || self.sessions.values().any(|s| !s.follow.chats.is_empty())
+    }
+
+    /// New messages of the followed chats, once: the lines, and how many.
+    pub fn news(&mut self) -> Option<(String, usize)> {
+        let mut sessions = std::mem::take(&mut self.sessions);
+        let mut l = Page { policy: &self.policy, json: false, compact: true, brief: 400, fields: None, out: String::new(), last: Default::default() };
+        let mut count = 0;
+        for s in sessions.values_mut() {
+            let mut news = std::mem::take(&mut s.follow.news);
+            // (the user may have hidden the chat since)
+            news.retain(|m| self.policy.need(Look).is_ok() && self.policy.account_ok(&s.account.id) && self.policy.chat_ok(str_of(m, "chat")));
+            count += news.len();
+            if news.len() > NEWS {
+                l.line(&format!("({} older ones: history has them)", news.len() - NEWS));
+                news.drain(..news.len() - NEWS);
+            }
+            for m in news {
+                l.message(s, telegram::readable(m), true);
+            }
+        }
+        let out = l.out;
+        self.sessions = sessions;
+        (count > 0).then_some((out, count))
     }
 
     fn look(&self, a: &Args) -> Res<Page<'_>> {
@@ -479,10 +558,48 @@ impl Ctx {
                 }
                 Ok(l.out)
             }
+            "follow" => {
+                if !self.agent {
+                    return usage("follow is for chat --mcp, which stays; here: watch ACCOUNT CHAT --after MSG --seconds 3600 ends when a message comes");
+                }
+                let chat = self.chat(s, a.word(1))?;
+                s.follow(&chat);
+                Ok(format!(
+                    "following {chat}: new messages come with later answers. To be woken by one while you wait, run in the background: chat --cli watch {} {chat} --seconds 3600\n",
+                    a.word(0)
+                ))
+            }
+            "unfollow" => {
+                let chat = (a.words.len() == 2).then(|| self.chat(s, a.word(1))).transpose()?;
+                s.follow.chats.retain(|c| chat.as_ref().is_some_and(|x| x != c));
+                let mut news = std::mem::take(&mut s.follow.news);
+                news.retain(|m| s.follow.has(str_of(m, "chat")));
+                s.follow.news = news;
+                Ok("ok\n".into())
+            }
             "watch" => {
                 let chat = (a.words.len() == 2).then(|| self.chat(s, a.word(1))).transpose()?;
+                if let Some(after) = a.get("after") {
+                    let (Some(chat), after) = (&chat, msg_id(s, after)?) else { return usage("--after needs a CHAT") };
+                    let mut have = s.history(chat, 100, None, None)?;
+                    // (one deleted since, or too old: all there is may be new)
+                    if let Some(i) = have.iter().position(|m| str_of(m, "id") == after) {
+                        have.drain(..=i);
+                    } else if !have.is_empty() {
+                        return failed(format!("{} is not among the newest 100 messages: history --since gives them", a.get("after").unwrap_or("")));
+                    }
+                    have.retain(|m| m["mine"] != true);
+                    if !have.is_empty() {
+                        s.follow.given(&have);
+                        s.fresh.retain(|f| !have.iter().any(|m| m["id"] == f["id"]));
+                        let mut l = self.look(a)?;
+                        have.into_iter().for_each(|m| l.message(s, m, false));
+                        return Ok(l.out);
+                    }
+                }
                 let seconds = a.number("seconds")?.unwrap_or(60).min(3600);
                 let got = watch(s, |id| self.policy.chat_ok(id) && chat.as_deref().is_none_or(|c| c == id || id.split(':').next() == Some(c)), seconds as u64)?;
+                s.follow.given(&got);
                 let mut l = self.look(a)?;
                 for m in got.into_iter().map(telegram::readable) {
                     if m["ev"] == "bot_update" { l.add(m, telegram::update_line) } else { l.message(s, m, chat.is_none()) }
@@ -588,6 +705,9 @@ fn with_reply(s: &Session, a: &Args, mut cmd: Value) -> Res<Value> {
     }
     Ok(cmd)
 }
+
+/// As many followed messages are given with one answer.
+const NEWS: usize = 20;
 
 /// New messages: the ones that came since the last look, else waits for one
 /// (and a moment more for those right behind it).
