@@ -5,6 +5,8 @@
 //! YouTube parts (yt-dlp, URL expiry) are not used here.
 //! Changed for chat: an `audio` of `SILENT_AUDIO` is silence as long as
 //! the video (videos without sound still need the clock).
+//! Level with ytcli 1.1.0 (6def72f), without yt-gpu: a fix of the sound, the
+//! clock or the decoders there belongs here as well, and the other way.
 #![allow(dead_code)]
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -593,6 +595,10 @@ fn out_fps(stream: &Stream) -> f64 {
 
 /// Set once a hardware decoder failed to give a picture: skipped from then on.
 static VAAPI_BROKEN: AtomicBool = AtomicBool::new(false);
+/// The driver would not show its picture's own memory: ffmpeg copies it out.
+static VAAPI_NO_MAP: AtomicBool = AtomicBool::new(false);
+/// The VA-API scaler would not give I420: NV12 is downloaded and split on the CPU.
+static VAAPI_NO_I420: AtomicBool = AtomicBool::new(false);
 static NVDEC_BROKEN: AtomicBool = AtomicBool::new(false);
 /// Source height a hardware decoder could not keep the frame rate at (the
 /// iGPU scaling 8K, say): skipped from that height up.
@@ -711,9 +717,18 @@ fn video_decoder(stream: &Stream, at: f64, size: (u32, u32)) -> Option<VideoFeed
     let native = hw.is_none() && sw >= 2 && sh >= 2 && sw <= w && sh <= h && (sw, sh) != (w, h) && std::env::var("YT_NATIVE").as_deref() != Ok("0");
     let filter = limit
         + &match hw {
-            // NV12 on the GPU needs even sizes: scale there to the even size above,
-            // download, cut the odd column/row off on the CPU
-            Some(Hw::Vaapi(_)) => format!("scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12,crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2),
+            // even sizes on the GPU: scale there to the even size above, download,
+            // cut the odd column/row off on the CPU. I420 straight from the GPU's
+            // scaler: NV12 needed a pass on the CPU to split its colour plane
+            // (ffmpeg 17.7 -> 10.9 Mcycles a 1838x1036 frame; the same picture,
+            // chroma within 3 levels); NV12 where the driver refuses I420.
+            Some(Hw::Vaapi(_)) => {
+                let f = if VAAPI_NO_I420.load(Ordering::Relaxed) { "nv12" } else { "yuv420p" };
+                // read in place where the driver lets us: hwdownload copies every
+                // picture twice first (ffmpeg took 30 % more, the same bytes)
+                let get = if VAAPI_NO_MAP.load(Ordering::Relaxed) { "hwdownload" } else { "hwmap=mode=read+direct" };
+                format!("scale_vaapi=w={}:h={}:format={f},{get},format={f},crop={w}:{h}:0:0:exact=1", w + w % 2, h + h % 2)
+            }
             // YouTube tags its video BT.709: taking that as the input's matrix
             // leaves the decoder's bytes as they are (no colour conversion). The
             // size is still given, so frames are that size whatever the stream is.
@@ -807,6 +822,8 @@ pub struct Playback {
     /// restarts in a row that did not bring it back.
     starved_since: Option<Instant>,
     stalls: u32,
+    /// Picture decoders in a row that ended without a picture.
+    blank: u32,
     /// The pictures' clock: wall time steered toward the audio clock, which
     /// moves in steps of a whole audio period (85 ms).
     smooth: Option<(f64, Instant)>,
@@ -822,24 +839,35 @@ impl Playback {
         let mut config: StreamConfig = default.into();
         config.buffer_size = buffer;
         let rate = config.sample_rate;
-        let (prod, cons) = HeapRb::<f32>::new(rate as usize * 2 * 2).split();
-        let shared = Arc::new(Shared {
-            epoch: Instant::now(),
-            rate,
-            generation: AtomicU64::new(1),
-            seen: AtomicU64::new(0),
-            base: AtomicU64::new(at.to_bits()),
-            paused: AtomicBool::new(false),
-            frozen: AtomicU64::new(at.to_bits()),
-            volume: AtomicU32::new(volume.to_bits()),
-            ended: AtomicBool::new(false),
-            silent_ends: AtomicU32::new(0),
-            heard_any: AtomicBool::new(false),
-            last_error: Mutex::new(String::new()),
-            starved: AtomicBool::new(true),
-            record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
-        });
-        let output = open_output(cons, Arc::clone(&shared), device, config, format)?;
+        let open = |config: StreamConfig| {
+            let (prod, cons) = HeapRb::<f32>::new(rate as usize * 2 * 2).split();
+            let shared = Arc::new(Shared {
+                epoch: Instant::now(),
+                rate,
+                generation: AtomicU64::new(1),
+                seen: AtomicU64::new(0),
+                base: AtomicU64::new(at.to_bits()),
+                paused: AtomicBool::new(false),
+                frozen: AtomicU64::new(at.to_bits()),
+                volume: AtomicU32::new(volume.to_bits()),
+                ended: AtomicBool::new(false),
+                silent_ends: AtomicU32::new(0),
+                heard_any: AtomicBool::new(false),
+                last_error: Mutex::new(String::new()),
+                starved: AtomicBool::new(true),
+                record: Mutex::new(Record { before: 0, real: 0, play_at: u64::MAX }),
+            });
+            open_output(cons, Arc::clone(&shared), device.clone(), config, format).map(|output| (output, prod, shared))
+        };
+        // some ALSA setups report one range and refuse a period outside
+        // another: then the device's own period rather than no playback
+        let (output, prod, shared) = match open(config) {
+            Err(_) if config.buffer_size != cpal::BufferSize::Default => {
+                config.buffer_size = cpal::BufferSize::Default;
+                open(config)?
+            }
+            opened => opened?,
+        };
         let prod = Arc::new(Mutex::new(prod));
         let audio = audio_decoder(&stream, at, Arc::clone(&shared), Arc::clone(&prod), 1);
         if audio.is_none() {
@@ -859,6 +887,7 @@ impl Playback {
             last_restart: Instant::now(),
             starved_since: None,
             stalls: 0,
+            blank: 0,
             smooth: None,
         })
     }
@@ -1069,6 +1098,9 @@ impl Playback {
             && (v.done.load(Ordering::Acquire) || v.started.elapsed() > Duration::from_secs(6))
         {
             match hw {
+                // read in place first; then copied; then as NV12; then no VA-API
+                Hw::Vaapi(_) if !VAAPI_NO_MAP.swap(true, Ordering::Relaxed) => {}
+                Hw::Vaapi(_) if !VAAPI_NO_I420.swap(true, Ordering::Relaxed) => {}
                 Hw::Vaapi(_) => VAAPI_BROKEN.store(true, Ordering::Relaxed),
                 Hw::Nvdec(_) => NVDEC_BROKEN.store(true, Ordering::Relaxed),
             }
@@ -1105,8 +1137,17 @@ impl Playback {
         }
         let video_dead = self.video.as_ref().is_some_and(|v| v.done.load(Ordering::Acquire) && v.pending.is_empty());
         if video_dead && !near_end && !self.stream.live && self.last_restart.elapsed() > Duration::from_secs(3) {
+            // after two that brought nothing the sound goes on alone,
+            // instead of a new ffmpeg every 3 s for ever
+            let got = self.video.as_ref().is_some_and(|v| v.got.load(Ordering::Acquire));
+            self.blank = if got { 0 } else { self.blank + 1 };
             self.last_restart = Instant::now();
-            self.video = video_decoder(&self.stream, clock, self.size);
+            if self.blank >= 2 {
+                self.stream.video = None;
+                self.set_video(false);
+            } else {
+                self.video = video_decoder(&self.stream, clock, self.size);
+            }
         }
         Tick::Playing
     }
@@ -1156,6 +1197,44 @@ mod tests {
         assert_eq!(kept(&["Error opening input files: Connection refused"]), "Error opening input files: Connection refused");
         // URLs never reach the log
         assert_eq!(kept(&tail[1..2]), "Error opening input file <url>");
+    }
+
+    /// Needs ffmpeg and an audio output; passes over a machine without one.
+    #[test]
+    fn a_picture_that_never_comes_is_given_up() {
+        let sound = std::env::temp_dir().join(format!("underchat-test-{}.wav", std::process::id()));
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "60"])
+            .arg(&sound)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let stream = Stream {
+            video: Some("/nonexistent/picture".into()),
+            audio: sound.display().to_string(),
+            width: 64,
+            height: 36,
+            vcodec: String::new(),
+            fps: 30.0,
+            duration: 60.0,
+            live: false,
+            user_agent: None,
+            title: String::new(),
+            channel: String::new(),
+        };
+        let Ok(mut p) = Playback::start(stream, 0.0, 0.0, true) else {
+            let _ = std::fs::remove_file(&sound);
+            return;
+        };
+        let start = Instant::now();
+        while p.has_video() && start.elapsed() < Duration::from_secs(12) {
+            std::thread::sleep(Duration::from_millis(100));
+            p.due_frame();
+            assert_eq!(p.tick(), Tick::Playing);
+        }
+        let _ = std::fs::remove_file(&sound);
+        assert!(!p.has_video() && p.heard(), "the sound goes on alone");
     }
 
     #[test]
