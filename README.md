@@ -94,7 +94,8 @@ The helpers speak JSON lines over stdin/stdout: see [docs/PROTOCOL.md](docs/PROT
 
 The [release archives](https://github.com/tarilka0gg/underchat/releases/latest)
 for Linux x86_64 have `chat`, its helpers and every library and tool they use
-(TDLib, WebRTC, FFmpeg, pango-view and the emoji font). Pick the one for your
+(TDLib, WebRTC, FFmpeg, pango-view, the emoji font and the model for "only my
+voice"). Pick the one for your
 system:
 
 - `underchat-<version>-linux-x86_64.tar.xz`: glibc 2.39 or newer (Ubuntu
@@ -106,8 +107,8 @@ Both need a CPU from 2013 on (x86-64-v3), the ALSA library (`libasound.so.2`;
 `alsa-lib` on Alpine; desktops have it) and PulseAudio or PipeWire for sound.
 
 ```sh
-tar xf underchat-0.2.0-linux-x86_64.tar.xz
-underchat-0.2.0-linux-x86_64/install.sh
+tar xf underchat-0.3.0-linux-x86_64.tar.xz
+underchat-0.3.0-linux-x86_64/install.sh
 chat
 ```
 

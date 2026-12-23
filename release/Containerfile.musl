@@ -5,4 +5,4 @@ RUN apk add --no-cache bash coreutils findutils grep sed tar xz file patchelf bi
         build-base linux-headers cmake samurai pkgconf gperf autoconf automake libtool rust cargo \
         zlib-dev openssl-dev curl-dev opus-dev libsodium-dev pulseaudio-dev ffmpeg-dev \
         rlottie-dev libjpeg-turbo-dev libvpx-dev openh264-dev alsa-lib-dev nlohmann-json \
-        ffmpeg pango-tools font-noto-emoji fontconfig
+        ffmpeg pango-tools font-noto-emoji fontconfig onnxruntime

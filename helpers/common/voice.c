@@ -97,7 +97,9 @@ static bool runtime(void) {
         const OrtApiBase *(*base)(void) = NULL;
         if (lib) *(void **)&base = dlsym(lib, "OrtGetApiBase");
         else fprintf(stderr, "voice: %s\n", dlerror());
-        const OrtApi *a = base ? base()->GetApi(ORT_API_VERSION) : NULL;
+        /* (every function used here is there since long before 16, and a
+         * distribution's runtime may be older than the headers) */
+        const OrtApi *a = base ? base()->GetApi(16) : NULL;
         if (a) {
             ort = a;
             if (!fine(ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "chat", &env))) ort = NULL;

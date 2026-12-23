@@ -92,7 +92,7 @@ fi
 if ! done_ tgcall; then
     helpers/telegram/call/fetch-tgcalls.sh
     cmake -S helpers/telegram/call -B target/tgcall -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DTGCALLS_DIR=$TGCALLS_DIR -DCMAKE_CXX_FLAGS="-I$P/include" -DCMAKE_EXE_LINKER_FLAGS="-L$P/lib" >/dev/null
+        -DTGCALLS_DIR=$TGCALLS_DIR -DCMAKE_CXX_FLAGS="-I$P/include" -DCMAKE_C_FLAGS="-I$P/include" -DCMAKE_EXE_LINKER_FLAGS="-L$P/lib" >/dev/null
     cmake --build target/tgcall -j "$jobs" > /cache/tgcall.log 2>&1 || { grep -E ' error: ' /cache/tgcall.log | head; exit 1; }
     cp target/tgcall/uc-tgcall $O/
     mark tgcall
@@ -123,6 +123,12 @@ cat > "$D/tools/fonts.conf" <<'EOF'
   <dir prefix="relative">fonts</dir>
 </fontconfig>
 EOF
+# "only my voice" in calls: the model, and ONNX Runtime (its own build for
+# glibc, Alpine's for musl)
+voxlock=$(helpers/common/get-voxlock.sh)
+mkdir -p "$D/voxlock"
+cp "$voxlock"/voxlock/*.onnx "$D/voxlock/"
+if $musl; then cp -L /usr/lib/libonnxruntime.so.1 "$D/voxlock/libonnxruntime.so"; else cp "$voxlock/voxlock/libonnxruntime.so" "$D/voxlock/"; fi
 skip='^(linux-vdso|ld-linux-x86-64|ld-musl-x86_64|libc|libc\.musl-x86_64|libm|libdl|libpthread|librt|libresolv|libutil|libasound)\.so'
 bundle() { # copy the libraries $1 needs (and theirs) into lib/
     # musl's ldd fails on a library not found yet (TDLib, before the rpath)
@@ -131,14 +137,14 @@ bundle() { # copy the libraries $1 needs (and theirs) into lib/
         [ -e "$D/lib/$soname" ] || cp -L "$path" "$D/lib/$soname"
     done
 }
-for f in "$D"/chat "$D"/uc-* "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view; do
+for f in "$D"/chat "$D"/uc-* "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view "$D"/voxlock/*.so; do
     if file "$f" | grep -q 'ELF.*dynamic'; then bundle "$f"; fi
 done
 for f in "$D"/lib/*.so*; do bundle "$f"; done
 for f in "$D"/chat "$D"/uc-*; do
     if file "$f" | grep -q 'ELF.*dynamic'; then patchelf --set-rpath '$ORIGIN/lib' "$f"; fi
 done
-for f in "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view; do patchelf --set-rpath '$ORIGIN/../lib' "$f"; done
+for f in "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view "$D"/voxlock/*.so; do patchelf --set-rpath '$ORIGIN/../lib' "$f"; done
 for f in "$D"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$f"; done
 strip --strip-unneeded "$D"/lib/*.so* "$D"/chat "$D"/uc-telegram "$D"/uc-tgs "$D"/uc-tgcall "$D"/uc-discord "$D"/uc-dcvoice 2>/dev/null || true
 
@@ -146,14 +152,14 @@ strip --strip-unneeded "$D"/lib/*.so* "$D"/chat "$D"/uc-telegram "$D"/uc-tgs "$D
 cp LICENSE "$D/licenses/underchat.txt"
 if $musl; then
     # Alpine keeps no licence texts: the packages inside with their licences
-    for f in "$D"/lib/*.so* "$D"/tools/ffmpeg "$D"/tools/pango-view /usr/share/fonts/noto/NotoColorEmoji.ttf; do
+    for f in "$D"/lib/*.so* /usr/lib/libonnxruntime.so.1 "$D"/tools/ffmpeg "$D"/tools/pango-view /usr/share/fonts/noto/NotoColorEmoji.ttf; do
         real=$(readlink -f "/usr/lib/$(basename "$f")" 2>/dev/null || true)
         [ -e "$real" ] || real=$(readlink -f "/lib/$(basename "$f")" 2>/dev/null || true)
         [ -e "$real" ] || real=/usr/bin/$(basename "$f")
         [ -e "$f" ] && case $f in /usr/*) real=$f ;; esac
         apk info -q --who-owns "$real" 2>/dev/null | sed 's/.* is owned by //' || true
     done | sort -u | while read -r pkg; do
-        apk info -a "${pkg%-*-r*}" 2>/dev/null | awk -v p="$pkg" '/license:$/ {getline; print p ": " $0; exit}'
+        apk info -a "${pkg%-[0-9]*-r[0-9]*}" 2>/dev/null | awk -v p="$pkg" '/license:$/ && !told {getline; print p ": " $0; told = 1}'
     done > "$D/licenses/alpine-packages.txt"
 else
     for pkg in $(for f in "$D"/lib/*.so* "$D"/tools/ffmpeg "$D"/tools/pango-view; do dpkg -S "$(readlink -f /usr/lib/x86_64-linux-gnu/$(basename "$f") 2>/dev/null || echo /usr/bin/$(basename "$f"))" 2>/dev/null | cut -d: -f1; done | sort -u); do
@@ -168,17 +174,20 @@ cp /cache/src/rnnoise/COPYING "$D/licenses/rnnoise.txt" 2>/dev/null || true
 cp /cache/src/yyjson/LICENSE "$D/licenses/yyjson.txt" 2>/dev/null || true
 cp /cache/build/src/libdave/LICENSE "$D/licenses/libdave.txt" 2>/dev/null || true
 cp /cache/build/src/mlspp/LICENSE "$D/licenses/mlspp.txt" 2>/dev/null || true
+cat "$voxlock/voxlock-NOTICE" "$voxlock/voxlock-LICENSE" > "$D/licenses/voxlock.txt"
+cp "$voxlock/LICENSE" "$D/licenses/onnxruntime.txt"
+cp "$voxlock/ThirdPartyNotices.txt" "$D/licenses/onnxruntime-third-party.txt"
 go_mod=$(go env GOMODCACHE)
 cp "$go_mod"/go.mau.fi/whatsmeow@*/LICENSE "$D/licenses/whatsmeow.txt" 2>/dev/null || true
 install -m755 release/install.sh "$D/install.sh"
 cp README.md "$D/"
 
 # checks: every program finds all its libraries, and the glibc it needs
-for f in "$D"/chat "$D"/uc-* "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view; do
+for f in "$D"/chat "$D"/uc-* "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view "$D"/voxlock/*.so; do
     file "$f" | grep -q 'ELF.*dynamic' || continue
     if ldd "$f" 2>&1 | grep -Eq 'not found|Error loading'; then echo "MISSING for $f:"; ldd "$f" 2>&1 | grep -E 'not found|Error loading'; exit 1; fi
 done
-$musl || echo "needs glibc $(for f in "$D"/chat "$D"/uc-* "$D"/lib/*.so* "$D"/tools/*; do objdump -T "$f" 2>/dev/null; done | grep -o 'GLIBC_[0-9.]*' | sort -V | uniq | tail -1)"
+$musl || echo "needs glibc $(for f in "$D"/chat "$D"/uc-* "$D"/lib/*.so* "$D"/voxlock/*.so "$D"/tools/*; do objdump -T "$f" 2>/dev/null; done | grep -o 'GLIBC_[0-9.]*' | sort -V | uniq | tail -1)"
 cd /cache && tar cf - "$name" | xz -T0 -9 > "/out/$name.tar.xz"
 (cd /out && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
 du -sh "$D" "/out/$name.tar.xz"
