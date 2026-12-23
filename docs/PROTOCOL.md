@@ -338,8 +338,12 @@ when the file is on disk already, as Telegram's do.
   `"after":"<message>"`: a part of a chat around a found message. Always with
   an id, so that other windows' histories get no holes.
 
-## v26: noise removal in calls (2026-12-23)
+## v26: cleaning the microphone in calls (2026-12-23)
 
-`{"cmd":"call_noise","off":bool}`: take the noise out of our microphone (true
-from the start). Applied at once, and to the next calls. The engines take it as
-`"noise_off"`, in their first line or later.
+`{"cmd":"call_voice","mode"?,"sample"?,"learn"?}`: `mode` is `off`, `noise`
+(fans, keys, the room; the start) or `mine` (other people too: only the voice
+in the file `sample` stays); `"learn":true` records that file anew from the
+next 3 s of speech. Applied at once, and to the next calls.
+`{"ev":"call_voice","what"}`: `loading`, `on`, `learning`, `learned`,
+`no sample`, `slow` (the computer is too busy: `noise` for now, tried again every 5 s) or what went wrong.
+See helpers/common/voice.h.

@@ -17,7 +17,7 @@ void tg_cmd_hangup(int64_t call);
 void tg_cmd_mute(bool on);
 /* hear nothing (and the speaker silent) */
 void tg_cmd_deafen(bool on);
-void tg_cmd_noise(bool off); /* take the noise out of our microphone */
+void tg_cmd_voice(yyjson_val *c); /* cleaning our microphone */
 /* PulseAudio device names ("" = default; NULL = unchanged) */
 void tg_cmd_devices(const char *input, const char *output);
 /* hang up and stop the engine (quitting) */

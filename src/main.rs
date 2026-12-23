@@ -24,6 +24,7 @@ mod wake;
 
 use crate::text::Cols;
 use accounts::{Account, State};
+use config::Voice;
 use helper::Event;
 use input::{Key, Mouse};
 use login::{Action, Login, Step};
@@ -475,6 +476,11 @@ struct MentionPick {
     query: String,
     people: Vec<Suggest>,
     sel: usize,
+}
+
+/// Three seconds of our voice, for keeping only it in calls.
+fn voice_sample() -> std::path::PathBuf {
+    accounts::data_dir().join("my-voice")
 }
 
 /// Picking the call's microphone or output.
@@ -1277,7 +1283,8 @@ impl App {
         true
     }
 
-    /// Keys in the call view: m mic, d sound, n noise removal, i / o devices, x hang up,
+    /// Keys in the call view: m mic, d sound, n noise removal, N our voice
+    /// for it, i / o devices, x hang up,
     /// c answer, esc / v closes it.
     fn call_view_key(&mut self, k: &Key) {
         if let Some(p) = &mut self.dev_pick {
@@ -1321,15 +1328,14 @@ impl App {
                 }
             }
             Key::Char('n') => {
-                self.config.call_noise_off = !self.config.call_noise_off;
+                self.config.call_voice = self.config.call_voice.next();
                 self.config.save();
-                let off = self.config.call_noise_off;
-                if let Some(c) = &self.call
-                    && let Some(h) = self.helpers.get_mut(&c.account)
-                {
-                    h.send(json!({ "cmd": "call_noise", "off": off }));
+                self.send_voice(false);
+                if self.config.call_voice == Voice::Mine && !voice_sample().exists() {
+                    self.say("press N, then talk for a few seconds: chat has to know your voice first");
                 }
             }
+            Key::Char('N') => self.send_voice(true),
             Key::Char(ch @ ('i' | 'o')) => {
                 let input = *ch == 'i';
                 let list = devices::list(input);
@@ -1348,6 +1354,17 @@ impl App {
             Key::Char('w') => self.watch_screen(),
             Key::Esc | Key::Char('q' | 'h') | Key::Left => self.call_view = false,
             _ => {}
+        }
+    }
+
+    /// How to clean the microphone, to the call's helper; learn: record our
+    /// voice anew.
+    fn send_voice(&mut self, learn: bool) {
+        let cmd = json!({ "cmd": "call_voice", "mode": self.config.call_voice.name(), "sample": voice_sample(), "learn": learn });
+        if let Some(c) = &self.call
+            && let Some(h) = self.helpers.get_mut(&c.account)
+        {
+            h.send(cmd);
         }
     }
 
@@ -1415,7 +1432,7 @@ impl App {
             );
         }
         let top = y0 + 4;
-        let bottom = y0 + h - 4; // last row for people
+        let bottom = y0 + h - 5; // last row for people
         if let Some(p) = &self.dev_pick {
             let title = if p.input { "Microphone for calls" } else { "Output for calls" };
             let _ = write!(out, "\x1b[{top};{}H\x1b[1m{title}\x1b[0m  {DIM}↑↓ enter pick, esc back\x1b[0m", x0 + 2);
@@ -1547,10 +1564,14 @@ impl App {
         } else {
             (
                 format!(
-                    "m mic {}  d sound {}  n noise removal {}  i mic: {}  o out: {}",
+                    "m mic {}  d sound {}  n noise removal {}  N record my voice  i mic: {}  o out: {}",
                     if muted { "OFF" } else { "on" },
                     if deaf { "OFF" } else { "on" },
-                    if self.config.call_noise_off { "on" } else { "OFF" },
+                    match self.config.call_voice {
+                        Voice::Off => "OFF",
+                        Voice::Noise => "on",
+                        Voice::Mine => "ONLY MY VOICE",
+                    },
                     fit(&dev(&self.config.call_input), 22).trim_end(),
                     fit(&dev(&self.config.call_output), 22).trim_end()
                 ),
@@ -1559,6 +1580,12 @@ impl App {
         };
         let _ = write!(out, "\x1b[{};{}H{DIM}{}\x1b[0m", y0 + h - 3, x0 + 2, fit(&sound, inner));
         let _ = write!(out, "\x1b[{};{}H{DIM}{}\x1b[0m", y0 + h - 2, x0 + 2, fit(keys, inner));
+        // what just happened (the bottom line shows the call itself)
+        if let Some((text, at)) = &self.status
+            && at.elapsed() < Duration::from_secs(8)
+        {
+            let _ = write!(out, "\x1b[{};{}H{ACCENT}{}\x1b[0m", y0 + h - 4, x0 + 2, fit(text, inner));
+        }
     }
 
     /// The call on the bottom line: who, how it's going, the keys for it.
@@ -1912,9 +1939,9 @@ impl App {
                     if fresh {
                         // a new call: its view opens, with the chosen devices
                         self.call_view = true;
-                        let off = self.config.call_noise_off;
+                        let voice = json!({ "cmd": "call_voice", "mode": self.config.call_voice.name(), "sample": voice_sample() });
                         if let Some(h) = self.helpers.get_mut(&id) {
-                            h.send(json!({ "cmd": "call_noise", "off": off }));
+                            h.send(voice);
                         }
                         let (i, o) = (self.config.call_input.clone().unwrap_or_default(), self.config.call_output.clone().unwrap_or_default());
                         if (!i.is_empty() || !o.is_empty())
@@ -2142,6 +2169,18 @@ impl App {
                         self.inline_fill();
                     }
                 }
+            }
+            Some("call_voice") => {
+                let text = match body["what"].as_str().unwrap_or("") {
+                    "loading" => "getting ready to keep only your voice…",
+                    "on" => "only your voice is heard now",
+                    "learning" => "talk normally for a few seconds, with nobody else talking…",
+                    "learned" => "your voice is saved, on this computer only",
+                    "no sample" => "press N, then talk for a few seconds: chat has to know your voice first",
+                    "slow" => "the computer is too busy to keep only your voice: others may be heard for now",
+                    other => other,
+                };
+                self.say(text);
             }
             Some("call_speaking") => {
                 if let Some(c) = &mut self.call {
@@ -6006,7 +6045,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("space", "show or hide a group's topics / a channel's threads (enter on a ▸ forum too)"),
             ("c", "voice call the picked person (Telegram) or DM (Discord), join a 🔊 voice channel; answers a ringing call"),
             ("x / M", "hang up or turn a call down / microphone off and on"),
-            ("v", "the call view: who is in it, talking, mic and sound; m mic, d sound, n noise removal, i / o devices"),
+            (
+                "v",
+                "the call view: who is in it, talking, mic and sound; m mic, d sound, n noise removal (also of other people: only your voice), N record your voice for that, i / o devices",
+            ),
             ("q", "quit"),
         ],
     ),

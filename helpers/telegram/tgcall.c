@@ -32,7 +32,7 @@ static time_t connected_at;
 static bool my_mute, my_deaf, their_mic_off;
 static char last_state[16];
 static char in_dev[256], out_dev[256];
-static bool noise_off = true; /* take the noise out of our microphone */
+static char voice[16] = "noise", voice_sample[512]; /* cleaning our microphone, see common/voice.h */
 static bool call_video;                 /* a video call (or asked for one) */
 static char video_them[600], video_me[600], my_video[16] = "off", their_video[16] = "inactive";
 static char versions[512] = "[\"9.0.0\",\"8.0.0\",\"7.0.0\",\"5.0.0\",\"2.7.7\"]";
@@ -149,6 +149,7 @@ static void *engine_reader(void *arg) {
         pthread_mutex_unlock(&mu);
         const char *sig = uc_str(m, "signal"), *st = uc_str(m, "state"), *err = uc_str(m, "error"), *talk = uc_str(m, "speaking");
         yyjson_val *tm = yyjson_obj_get(m, "their_mic_off");
+        if (id && uc_str(m, "voice")) uc_emit("call_voice", "what", uc_str(m, "voice"), NULL);
         if (talk && id) {
             yyjson_mut_doc *e = yyjson_mut_doc_new(NULL);
             yyjson_mut_val *eo = yyjson_mut_obj(e);
@@ -232,7 +233,8 @@ static void engine_start(yyjson_val *ready, bool outgoing) {
     yyjson_mut_obj_add_int(d, o, "max_layer", yyjson_get_int(yyjson_obj_get(proto, "max_layer")));
     yyjson_mut_obj_add_strcpy(d, o, "custom", uc_str(ready, "custom_parameters") ? uc_str(ready, "custom_parameters") : "");
     yyjson_mut_obj_add_strcpy(d, o, "input", in_dev);
-    yyjson_mut_obj_add_bool(d, o, "noise_off", noise_off);
+    yyjson_mut_obj_add_strcpy(d, o, "voice", voice);
+    yyjson_mut_obj_add_strcpy(d, o, "voice_sample", voice_sample);
     yyjson_mut_obj_add_strcpy(d, o, "output", out_dev);
     /* video: a camera from the start for video calls; frame files kept in
        the user's runtime folder (memory, not disk) */
@@ -434,10 +436,13 @@ void tg_cmd_video(const char *mode) {
     pthread_mutex_unlock(&mu);
 }
 
-void tg_cmd_noise(bool off) {
+void tg_cmd_voice(yyjson_val *c) {
     pthread_mutex_lock(&mu);
-    noise_off = off;
-    if (engine_in) fprintf(engine_in, "{\"noise_off\":%s}\n", off ? "true" : "false");
+    if (uc_str(c, "sample")) snprintf(voice_sample, sizeof voice_sample, "%s", uc_str(c, "sample"));
+    const char *how = uc_str(c, "mode");
+    if (how) snprintf(voice, sizeof voice, "%s", !strcmp(how, "off") || !strcmp(how, "mine") ? how : "noise");
+    if (engine_in && how) fprintf(engine_in, "{\"voice\":\"%s\"}\n", voice);
+    if (engine_in && yyjson_get_bool(yyjson_obj_get(c, "learn"))) fputs("{\"voice_learn\":true}\n", engine_in);
     pthread_mutex_unlock(&mu);
 }
 

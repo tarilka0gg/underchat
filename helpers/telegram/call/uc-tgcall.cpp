@@ -20,7 +20,7 @@
 // Stops when told to, or when stdin closes.
 
 #include "FakeAudioDeviceModule.h"
-#include <rnnoise.h>
+#include "../../common/voice.h"
 #include "Instance.h"
 #include "StaticThreads.h"
 #include "VideoCaptureInterface.h"
@@ -117,8 +117,8 @@ std::mutex dev_mu;
 std::string in_dev, out_dev;
 std::atomic<int> dev_gen{0};
 std::atomic<bool> deaf{false};
-// take the noise out of our microphone (RNNoise; adds 20 ms)
-std::atomic<bool> noise_off{true};
+// cleans our microphone
+Voice *voice = nullptr;
 
 long long now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -206,7 +206,6 @@ class Mic : public tgcalls::FakeAudioDeviceModule::Recorder {
 public:
     ~Mic() override {
         if (s_) pa_simple_free(s_);
-        if (ns_) rnnoise_destroy(ns_);
     }
     tgcalls::AudioFrame Record() override {
         tgcalls::AudioFrame f{};
@@ -220,11 +219,16 @@ public:
             return f;
         }
         if (pa_simple_read(s_, buf_.data(), buf_.size() * 2, nullptr) < 0) return f;
-        if (ns_ && noise_off.load()) {
-            std::array<float, 480> x;
-            std::copy(buf_.begin(), buf_.end(), x.begin());
-            rnnoise_process_frame(ns_, x.data(), x.data());
-            for (size_t i = 0; i < x.size(); i++) buf_[i] = int16_t(std::clamp(x[i], -32768.0f, 32767.0f));
+        if (!muted_.load()) {
+            // it takes 20 ms at a time: one half waits for the other
+            std::array<int16_t, 480> in = buf_;
+            std::copy(in.begin(), in.end(), next_.begin() + (second_ ? 480 : 0));
+            if (second_) {
+                voice_clean(voice, next_.data());
+                block_ = next_;
+            }
+            std::copy_n(block_.begin() + (second_ ? 0 : 480), 480, buf_.begin());
+            second_ = !second_;
         }
         if (!muted_.load() && loud(buf_.data(), buf_.size(), 1)) me_talk.loud_at = now_ms();
         f.audio_samples = buf_.data();
@@ -242,7 +246,8 @@ private:
     pa_simple *s_ = nullptr;
     int gen_ = 0;
     std::array<int16_t, 480> buf_{};  // 10 ms
-    DenoiseState *ns_ = rnnoise_create(nullptr);
+    std::array<int16_t, VOICE_BLOCK> block_{}, next_{};
+    bool second_ = false;
 };
 
 // ---- video: frames into a file the window reads ----
@@ -415,13 +420,14 @@ int main(int argc, char **argv) {
     d.signalingDataEmitted = [](const std::vector<uint8_t> &data) {
         emit(json11::Json::object{{"signal", b64(data.data(), data.size())}});
     };
+    voice = voice_new(cfg["voice_sample"].string_value().c_str(), [](const char *what) { emit(json11::Json::object{{"voice", what}}); });
+    voice_mode(voice, voice_mode_named(cfg["voice"].is_string() ? cfg["voice"].string_value().c_str() : nullptr));
     tgcalls::FakeAudioDeviceModule::Options opts;
     opts.samples_per_sec = 48000;
     opts.num_channels = 1;
     {
         std::lock_guard<std::mutex> l(dev_mu);
         in_dev = cfg["input"].string_value();
-        if (cfg["noise_off"].is_bool()) noise_off = cfg["noise_off"].bool_value();
         out_dev = cfg["output"].string_value();
     }
     auto mic = std::make_shared<Mic>();
@@ -476,8 +482,10 @@ int main(int argc, char **argv) {
             call->setMuteMicrophone(m["mute"].bool_value());
         } else if (m["deaf"].is_bool()) {
             deaf = m["deaf"].bool_value();
-        } else if (m["noise_off"].is_bool()) {
-            noise_off = m["noise_off"].bool_value();
+        } else if (m["voice"].is_string()) {
+            voice_mode(voice, voice_mode_named(m["voice"].string_value().c_str()));
+        } else if (m["voice_learn"].bool_value()) {
+            voice_learn(voice);
         } else if (m["input"].is_string() || m["output"].is_string()) {
             {
                 std::lock_guard<std::mutex> l(dev_mu);

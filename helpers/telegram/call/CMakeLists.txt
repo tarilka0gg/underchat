@@ -65,5 +65,8 @@ target_compile_definitions(tgcalls PUBLIC TGCALLS_USE_STD_OPTIONAL PRIVATE WEBRT
 target_compile_options(tgcalls PRIVATE -w)
 target_link_libraries(tgcalls PUBLIC tg_owt::tg_owt PkgConfig::DEPS rnnoise)
 
-add_executable(uc-tgcall uc-tgcall.cpp)
-target_link_libraries(uc-tgcall PRIVATE tgcalls pthread)
+execute_process(COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../common/get-voxlock.sh OUTPUT_VARIABLE VOXLOCK
+  OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+add_executable(uc-tgcall uc-tgcall.cpp ../../common/voice.c)
+target_link_libraries(uc-tgcall PRIVATE tgcalls pthread ${CMAKE_DL_LIBS} m)
+target_include_directories(uc-tgcall SYSTEM PRIVATE ${VOXLOCK}/include)

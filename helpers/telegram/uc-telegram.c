@@ -381,8 +381,8 @@ int main(int argc, char **argv) {
                                r ? strtoll(r, NULL, 10) : 0);
         } else if (!strcmp(cmd, "deafen")) {
             tg_cmd_deafen(yyjson_get_bool(yyjson_obj_get(c, "on")));
-        } else if (!strcmp(cmd, "call_noise")) {
-            tg_cmd_noise(yyjson_get_bool(yyjson_obj_get(c, "off")));
+        } else if (!strcmp(cmd, "call_voice")) {
+            tg_cmd_voice(c);
         } else if (!strcmp(cmd, "call_devices")) {
             tg_cmd_devices(uc_str(c, "input"), uc_str(c, "output"));
         } else if (!strcmp(cmd, "logout")) {

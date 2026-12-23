@@ -29,14 +29,15 @@ $(OUT)/uc-tgs: telegram/uc-tgs.c
 
 # Discord voice: libdave + mlspp (static, C++), built by discord/build-dave.sh
 DAVE ?= $(HOME)/.cache/underchat-build/dave-prefix
-$(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h discord/build-dave.sh
+$(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h common/voice.c common/voice.h discord/build-dave.sh
 	@mkdir -p $(OUT)
 	discord/build-dave.sh
 	$(CC) $(CFLAGS) -I$(DAVE)/include -c -o $(OUT)/uc-dcvoice.o discord/uc-dcvoice.c
 	$(CC) $(CFLAGS) -c -o $(OUT)/dcvideo.o discord/dcvideo.c
-	$(LINK_CXX) -o $@ $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o -L$(DAVE)/lib -L$(DAVE)/lib64 -ldave -lmlspp -lhpke -ltls_syntax -lbytes \
-		-lcrypto -lcurl -lyyjson -lopus -lrnnoise -lsodium -lpulse-simple -lpulse -lpthread -lm -lavcodec -lavutil -lswscale
-	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o
+	$(CC) $(CFLAGS) -isystem $$(common/get-voxlock.sh)/include -c -o $(OUT)/voice.o common/voice.c
+	$(LINK_CXX) -o $@ $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o $(OUT)/voice.o -L$(DAVE)/lib -L$(DAVE)/lib64 -ldave -lmlspp -lhpke -ltls_syntax -lbytes \
+		-lcrypto -lcurl -lyyjson -lopus -lrnnoise -lsodium -lpulse-simple -lpulse -lpthread -lm -ldl -lavcodec -lavutil -lswscale
+	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o $(OUT)/voice.o
 
 # the helpers on stand-ins for TDLib and Discord's servers, with the
 # compiler's memory and thread checks; never talks to the real ones

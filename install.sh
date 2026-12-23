@@ -37,4 +37,12 @@ done
 cp helpers/discord/uc-captcha "$dest/.uc-captcha.new"
 chmod 755 "$dest/.uc-captcha.new"
 mv -f "$dest/.uc-captcha.new" "$dest/uc-captcha"
+# "only my voice" in calls: the model and what runs it
+voxlock=$(helpers/common/get-voxlock.sh)/voxlock
+mkdir -p "$dest/voxlock"
+for f in "$voxlock"/*; do
+    cmp -s "$f" "$dest/voxlock/${f##*/}" && continue
+    cp "$f" "$dest/voxlock/.new"
+    mv -f "$dest/voxlock/.new" "$dest/voxlock/${f##*/}"
+done
 echo "installed to $dest"

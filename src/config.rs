@@ -10,6 +10,35 @@ pub const STYLES: [Style; 4] = [Style::OverMini, Style::EdgeMini, Style::Mini, S
 /// How many times finer than the terminal grid mini ASCII is drawn (`z`).
 pub const SCALES: [f32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
 
+/// What is taken out of our microphone in calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Voice {
+    Off,
+    /// fans, keys, the room
+    Noise,
+    /// other people too: only the recorded voice stays
+    Mine,
+}
+
+impl Voice {
+    /// as the helpers call it
+    pub fn name(self) -> &'static str {
+        match self {
+            Voice::Off => "off",
+            Voice::Noise => "noise",
+            Voice::Mine => "mine",
+        }
+    }
+
+    pub fn next(self) -> Voice {
+        match self {
+            Voice::Off => Voice::Noise,
+            Voice::Noise => Voice::Mine,
+            Voice::Mine => Voice::Off,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub style: Style,
@@ -25,8 +54,8 @@ pub struct Config {
     /// Call microphone and output (PulseAudio names); None = the default.
     pub call_input: Option<String>,
     pub call_output: Option<String>,
-    /// Take the noise out of the microphone in calls.
-    pub call_noise_off: bool,
+    /// What is taken out of the microphone in calls.
+    pub call_voice: Voice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +97,7 @@ impl Default for Config {
             channels_first: true,
             call_input: None,
             call_output: None,
-            call_noise_off: true,
+            call_voice: Voice::Noise,
         }
     }
 }
@@ -109,7 +138,8 @@ impl Config {
                 ("channels", v) => c.channels_first = v != "below",
                 ("call_microphone", v) => c.call_input = (!v.is_empty() && v != "default").then(|| v.to_string()),
                 ("call_output", v) => c.call_output = (!v.is_empty() && v != "default").then(|| v.to_string()),
-                ("call_noise_removal", v) => c.call_noise_off = v != "off",
+                ("call_noise_removal", "off") => c.call_voice = Voice::Off,
+                ("call_noise_removal", "mine") => c.call_voice = Voice::Mine,
                 ("account", v) => c.account = (!v.is_empty() && v != "all").then(|| v.to_string()),
                 ("layout", v) => c.layout = [Layout::All, Layout::Info, Layout::One].into_iter().find(|l| l.name() == v).unwrap_or(c.layout),
                 _ => {}
@@ -125,7 +155,7 @@ impl Config {
 
     fn save_to_string(&self) -> String {
         format!(
-            "# underchat settings\n# pictures: over-mini, edge-mini, mini or image (g/G)\nstyle = {}\n# mini ASCII this many times finer than the terminal grid (z)\nscale = {}\n# the picture, dimmed, between the letter rows instead of black: on or off (b)\nfill = {}\n# an open chat: all (list, chat, info), info (chat and info) or one (the chat alone) (w)\nlayout = {}\n# the account the chat list shows (A)\naccount = {}\n# channels and servers: above or below people and groups (C)\nchannels = {}\n# calls: the microphone and the output (default, or a device from the call view's i / o)\ncall_microphone = {}\ncall_output = {}\n# take the noise out of the microphone: on or off (n in the call view)\ncall_noise_removal = {}\n",
+            "# underchat settings\n# pictures: over-mini, edge-mini, mini or image (g/G)\nstyle = {}\n# mini ASCII this many times finer than the terminal grid (z)\nscale = {}\n# the picture, dimmed, between the letter rows instead of black: on or off (b)\nfill = {}\n# an open chat: all (list, chat, info), info (chat and info) or one (the chat alone) (w)\nlayout = {}\n# the account the chat list shows (A)\naccount = {}\n# channels and servers: above or below people and groups (C)\nchannels = {}\n# calls: the microphone and the output (default, or a device from the call view's i / o)\ncall_microphone = {}\ncall_output = {}\n# take the noise out of the microphone: on, off, or mine (other people too) (n in the call view)\ncall_noise_removal = {}\n",
             self.style.name(),
             self.scale,
             if self.fill { "on" } else { "off" },
@@ -134,7 +164,11 @@ impl Config {
             if self.channels_first { "above" } else { "below" },
             self.call_input.as_deref().unwrap_or("default"),
             self.call_output.as_deref().unwrap_or("default"),
-            if self.call_noise_off { "on" } else { "off" }
+            match self.call_voice {
+                Voice::Off => "off",
+                Voice::Noise => "on",
+                Voice::Mine => "mine",
+            }
         )
     }
 }
@@ -157,12 +191,14 @@ mod tests {
                 channels_first: true,
                 call_input: None,
                 call_output: None,
-                call_noise_off: true
+                call_voice: Voice::Noise
             }
         );
         assert!(!Config::parse("channels = below").channels_first);
-        assert!(!Config::parse("call_noise_removal = off").call_noise_off);
-        assert!(Config::parse("call_output = default").call_noise_off);
+        for v in [Voice::Off, Voice::Noise, Voice::Mine] {
+            let c = Config { call_voice: v, ..Config::default() };
+            assert_eq!(Config::parse(&c.save_to_string()).call_voice, v);
+        }
         assert_eq!(Config::parse("account = telegram-17").account.as_deref(), Some("telegram-17"));
         assert_eq!(Config::parse("account = all").account, None);
         assert!(!Config::parse("fill = off").fill);
