@@ -95,7 +95,9 @@ int main(int argc, char **argv) {
             p[n] = (Pkt){1000 + at, (uint16_t)seq, ts, (int)((uint16_t)(seq - first + 50)) % have};
             n++;
         }
-        Result r = play(p, n, encode(mono, have), 0, stdout);
+        Enc *e = encode(mono, have);
+        Result r = play(p, n, e, 0, stdout);
+        free(e);
         fprintf(stderr, "%d packets: silent %d of %d, made up %ld, late %ld, shortened %ld, waits %d ms\n", n, r.silent, r.blocks, r.st.filled, r.st.late, r.st.sped, r.st.wait_ms);
         return 0;
     }
@@ -124,6 +126,13 @@ int main(int argc, char **argv) {
             if (net[i].at > 9000 + s * 9000 && net[i].at < 9300 + s * 9000) net[i].at = 9300 + s * 9000 + i * 0.01;
     Result r = play(net, n, e, 0, NULL);
     expect("300 ms of nothing", r, 24, 4, 20, 240);
+    /* a bad connection: every 700 ms what was said in the last 300 comes at once, in any order */
+    n = build(5, 0, 0, 0);
+    for (int i = 0; i < n; i++) {
+        double in = fmod(net[i].at, 700);
+        if (in > 400) net[i].at += 700 - in + roll();
+    }
+    expect("in clumps of 300 ms", play(net, n, e, 0, NULL), 30, 4, 25, 400);
     n = build(5, 0, 0, 0);
     for (int i = 0; i < n; i++)
         if (net[i].k >= 700) net[i].at += 5000, net[i].ts += 240000; /* a pause, after the silent packets */

@@ -6,9 +6,9 @@
 #include <string.h>
 
 enum {
-    SLOTS = 64,          /* packets kept: 1.3 s */
-    BINS = 16,           /* lateness, 20 ms each */
-    LEAST = 2, MOST = 12, /* packets to wait for: 40 to 240 ms */
+    SLOTS = 128,         /* packets kept: 2.6 s */
+    BINS = 32,           /* lateness, 20 ms each */
+    LEAST = 3, MOST = 30, /* packets to wait for: 60 to 600 ms */
     MADE_UP = 5,         /* 20 ms pieces made up before we call it a pause */
     FADE = 240,          /* 5 ms */
     WINDOW = 480,        /* what is compared to find a place to cut */
@@ -86,8 +86,10 @@ static void measure(Jitter *j, uint32_t ts, double now) {
     first = j->low[0] < j->low[1] ? j->low[0] : j->low[1];
     int bin = (int)((d - first) / 20);
     float sum = 0;
-    for (int i = 0; i < BINS; i++) j->late[i] *= 0.998f;
-    j->late[bin < BINS ? bin : BINS - 1] += 0.002f;
+    /* a stall is learnt from at once and forgotten slowly (some 20 s) */
+    float weight = bin + 2 > j->target ? 0.02f : 0.002f;
+    for (int i = 0; i < BINS; i++) j->late[i] *= 1 - weight;
+    j->late[bin < BINS ? bin : BINS - 1] += weight;
     int k = 0;
     while (k < BINS - 1 && (sum += j->late[k]) < 0.97f) k++;
     j->target = k + 2 < LEAST ? LEAST : k + 2 > MOST ? MOST : k + 2;
