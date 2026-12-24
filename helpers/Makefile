@@ -29,7 +29,7 @@ $(OUT)/uc-tgs: telegram/uc-tgs.c
 
 # Discord voice: libdave + mlspp (static, C++), built by discord/build-dave.sh
 DAVE ?= $(HOME)/.cache/underchat-build/dave-prefix
-$(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h discord/jitter.c discord/jitter.h common/voice.c common/voice.h discord/build-dave.sh
+$(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h discord/jitter.c discord/jitter.h discord/rtp.h common/voice.c common/voice.h discord/build-dave.sh
 	@mkdir -p $(OUT)
 	discord/build-dave.sh
 	$(CC) $(CFLAGS) -I$(DAVE)/include -c -o $(OUT)/uc-dcvoice.o discord/uc-dcvoice.c

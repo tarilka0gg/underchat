@@ -20,6 +20,7 @@
 #include "../common/voice.h"
 #include "dcvideo.h"
 #include "jitter.h"
+#include "rtp.h"
 #include <netdb.h>
 #include <math.h>
 #include <openssl/evp.h>
@@ -309,6 +310,9 @@ static void execute(int version) {
         say("{\"e2ee\":false}");
     } else {
         use_my_key();
+        /* from here on what is not encrypted is not played (what is on its way
+         * still is, for 10 s) */
+        for (int i = 0; i < npeers; i++) daveDecryptorTransitionToPassthroughMode(peers[i].dec, false);
         say("{\"e2ee\":true}");
         say_code();
     }
@@ -612,7 +616,8 @@ static void *receiver(void *arg) {
         size_t pn;
         if (!unseal(plain, &pn, b, hn, b + hn, n - hn - 4, b + n - 4)) continue;
         size_t skip = ext ? (size_t)(b[hn - 2] << 8 | b[hn - 1]) * 4 : 0;
-        if (skip >= pn) continue;
+        size_t len = rtp_payload(b, plain, pn, skip);
+        if (!len) continue;
         uint32_t ssrc = (uint32_t)b[8] << 24 | b[9] << 16 | b[10] << 8 | b[11];
         if (vcodec) {
             /* video: a frame once its last packet is in, decrypted, decoded */
@@ -620,7 +625,7 @@ static void *receiver(void *arg) {
             uint32_t ts = (uint32_t)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7];
             size_t flen = 0;
             int ask = 0;
-            uint8_t *vf = vid_rtp(ssrc, vcodec, seq, ts, b[1] & 0x80, plain + skip, pn - skip, &flen, &ask);
+            uint8_t *vf = vid_rtp(ssrc, vcodec, seq, ts, b[1] & 0x80, plain + skip, len, &flen, &ask);
             if (ask) ask_keyframe(ssrc);
             if (vf) {
                 pthread_mutex_lock(&mu);
@@ -642,7 +647,7 @@ static void *receiver(void *arg) {
         pthread_mutex_lock(&mu);
         peer *p = peer_by_ssrc(ssrc);
         size_t fn = 0;
-        if (p && daveDecryptorDecrypt(p->dec, DAVE_MEDIA_TYPE_AUDIO, plain + skip, pn - skip, frame, sizeof frame, &fn) == DAVE_DECRYPTOR_RESULT_CODE_SUCCESS) {
+        if (p && daveDecryptorDecrypt(p->dec, DAVE_MEDIA_TYPE_AUDIO, plain + skip, len, frame, sizeof frame, &fn) == DAVE_DECRYPTOR_RESULT_CODE_SUCCESS) {
             atomic_fetch_add(&n_ok, 1);
             if (p->sound) jitter_put(p->sound, (uint16_t)(b[2] << 8 | b[3]), (uint32_t)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7], frame, fn, now_exact());
         }

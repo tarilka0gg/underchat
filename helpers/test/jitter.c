@@ -2,6 +2,7 @@
  * measured. With a file of arrivals (ms, sequence, time stamp a line) and one
  * of sound (48 kHz mono s16), replays those and writes the sound to stdout. */
 #include "../discord/jitter.h"
+#include "../discord/rtp.h"
 #include <math.h>
 #include <opus/opus.h>
 #include <stdio.h>
@@ -101,6 +102,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%d packets: silent %d of %d, made up %ld, late %ld, shortened %ld, waits %d ms\n", n, r.silent, r.blocks, r.st.filled, r.st.late, r.st.sped, r.st.wait_ms);
         return 0;
     }
+    /* extension (2) + payload (3) + padding (4, itself counted) */
+    const uint8_t with[] = {0xB0}, without[] = {0x90}, p[] = {9, 9, 1, 2, 3, 0, 0, 0, 4}, all[] = {0, 0, 3}, none[] = {1, 2, 0}, more[] = {1, 2, 200};
+    bool fine = rtp_payload(with, p, 9, 2) == 3 && rtp_payload(without, p, 9, 2) == 7 && !rtp_payload(with, all, 3, 0) && !rtp_payload(with, none, 3, 0) &&
+                !rtp_payload(with, more, 3, 0) && !rtp_payload(with, p, 2, 2) && !rtp_payload(without, p, 2, 8);
+    printf("padding                  %s\n", fine ? "ok" : "FAIL");
+    bad += !fine;
     int16_t *tone = malloc(N * JIT_FRAME * sizeof *tone);
     for (int i = 0; i < N * JIT_FRAME; i++) tone[i] = (int16_t)(8000 * sin(2 * M_PI * 300 * i / JIT_RATE));
     Enc *e = encode(tone, N);
