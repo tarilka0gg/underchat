@@ -29,15 +29,16 @@ $(OUT)/uc-tgs: telegram/uc-tgs.c
 
 # Discord voice: libdave + mlspp (static, C++), built by discord/build-dave.sh
 DAVE ?= $(HOME)/.cache/underchat-build/dave-prefix
-$(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h common/voice.c common/voice.h discord/build-dave.sh
+$(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h discord/jitter.c discord/jitter.h common/voice.c common/voice.h discord/build-dave.sh
 	@mkdir -p $(OUT)
 	discord/build-dave.sh
 	$(CC) $(CFLAGS) -I$(DAVE)/include -c -o $(OUT)/uc-dcvoice.o discord/uc-dcvoice.c
 	$(CC) $(CFLAGS) -c -o $(OUT)/dcvideo.o discord/dcvideo.c
+	$(CC) $(CFLAGS) -c -o $(OUT)/jitter.o discord/jitter.c
 	$(CC) $(CFLAGS) -isystem $$(common/get-voxlock.sh)/include -c -o $(OUT)/voice.o common/voice.c
-	$(LINK_CXX) -o $@ $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o $(OUT)/voice.o -L$(DAVE)/lib -L$(DAVE)/lib64 -ldave -lmlspp -lhpke -ltls_syntax -lbytes \
+	$(LINK_CXX) -o $@ $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o $(OUT)/jitter.o $(OUT)/voice.o -L$(DAVE)/lib -L$(DAVE)/lib64 -ldave -lmlspp -lhpke -ltls_syntax -lbytes \
 		-lcrypto -lcurl -lyyjson -lopus -lrnnoise -lsodium -lpulse-simple -lpulse -lpthread -lm -ldl -lavcodec -lavutil -lswscale
-	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o $(OUT)/voice.o
+	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o $(OUT)/jitter.o $(OUT)/voice.o
 
 # the helpers on stand-ins for TDLib and Discord's servers, with the
 # compiler's memory and thread checks; never talks to the real ones
@@ -50,11 +51,13 @@ check:
 	@mkdir -p $(OUT)
 	$(SAN) -fsanitize=address,undefined -o $(OUT)/uc-telegram.asan $(STUBBED)
 	$(SAN) -fsanitize=thread -o $(OUT)/uc-telegram.tsan $(STUBBED)
+	$(SAN) -std=gnu11 -fsanitize=address,undefined -o $(OUT)/jitter.asan test/jitter.c discord/jitter.c -lopus -lm
+	$(OUT)/jitter.asan
 	python3 test/telegram.py $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan
 	$(SAN) $(FAKE_DC) -fsanitize=address,undefined -o $(OUT)/uc-discord.asan $(DISCORD)
 	$(SAN) $(FAKE_DC) -o $(OUT)/uc-discord.plain $(DISCORD)
 	python3 test/discord.py $(CHECK_PORT) $(OUT)/uc-discord.asan $(OUT)/uc-discord.plain
-	rm -f $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan $(OUT)/uc-discord.asan $(OUT)/uc-discord.plain
+	rm -f $(OUT)/jitter.asan $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan $(OUT)/uc-discord.asan $(OUT)/uc-discord.plain
 
 clean:
 	rm -f $(OUT)/uc-telegram $(OUT)/uc-tgs $(OUT)/uc-discord $(OUT)/uc-dcvoice

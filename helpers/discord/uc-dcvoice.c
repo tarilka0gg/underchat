@@ -19,6 +19,7 @@
 #include <dave/dave.h>
 #include "../common/voice.h"
 #include "dcvideo.h"
+#include "jitter.h"
 #include <netdb.h>
 #include <math.h>
 #include <openssl/evp.h>
@@ -47,7 +48,7 @@
 #define CH 2
 #define FRAME 960 /* 20 ms */
 #define MAXUSERS 32
-#define QLEN 8 /* frames waiting to play per speaker (160 ms) */
+_Static_assert(RATE == JIT_RATE && CH == JIT_CH && FRAME == JIT_FRAME, "one format");
 
 static char endpoint[256], vtoken[256], vsession[128], server[32], me[32], channel[32];
 /* watching someone's screen: no microphone, and the group is the stream's */
@@ -115,6 +116,12 @@ static long now_ms(void) {
     return t.tv_sec * 1000L + t.tv_nsec / 1000000;
 }
 
+static double now_exact(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000 + (double)t.tv_nsec / 1e6;
+}
+
 static const char *str(yyjson_val *o, const char *k) { return yyjson_get_str(yyjson_obj_get(o, k)); }
 
 /* ---- people in the call ---- */
@@ -124,9 +131,7 @@ typedef struct {
     uint32_t ssrc;
     uint32_t vssrc[4]; /* their video streams (camera, screen) */
     DAVEDecryptorHandle dec;
-    OpusDecoder *opus;
-    int16_t q[QLEN][FRAME * CH];
-    int qhead, qlen;
+    Jitter *sound; /* what came and is not played yet */
     long loud_at; /* last time they were audible */
     bool shown;   /* "speaking" as last reported */
 } peer;
@@ -149,8 +154,7 @@ static peer *peer_by_id(const char *id, bool make) {
     snprintf(p->id, sizeof p->id, "%s", id);
     p->dec = daveDecryptorCreate();
     if (dave_version == 0) daveDecryptorTransitionToPassthroughMode(p->dec, true);
-    int err;
-    p->opus = opus_decoder_create(RATE, CH, &err);
+    p->sound = jitter_new();
     if (dave) daveSessionAddRecognizedUser(dave, id);
     return p;
 }
@@ -184,7 +188,7 @@ static void peer_drop(const char *id) {
     for (int i = 0; i < npeers; i++)
         if (!strcmp(peers[i].id, id)) {
             daveDecryptorDestroy(peers[i].dec);
-            opus_decoder_destroy(peers[i].opus);
+            jitter_free(peers[i].sound);
             if (dave) daveSessionRemoveRecognizedUser(dave, id);
             peers[i] = peers[--npeers];
             return;
@@ -588,11 +592,10 @@ static void *sender(void *arg) {
     return NULL;
 }
 
-/* Discord → RTP → DAVE → Opus → a speaker's queue */
+/* Discord → RTP → DAVE → a speaker's jitter.h */
 static void *receiver(void *arg) {
     (void)arg;
     static uint8_t b[4000], plain[4000], frame[4000];
-    static int16_t pcm[FRAME * CH * 6];
     while (!atomic_load(&quit)) {
         struct pollfd pf = {.fd = udp, .events = POLLIN};
         if (poll(&pf, 1, 200) <= 0) continue;
@@ -641,14 +644,7 @@ static void *receiver(void *arg) {
         size_t fn = 0;
         if (p && daveDecryptorDecrypt(p->dec, DAVE_MEDIA_TYPE_AUDIO, plain + skip, pn - skip, frame, sizeof frame, &fn) == DAVE_DECRYPTOR_RESULT_CODE_SUCCESS) {
             atomic_fetch_add(&n_ok, 1);
-            int got = opus_decode(p->opus, frame, (opus_int32)fn, pcm, FRAME * 6, 0);
-            if (got > 0 && loud(pcm, got * CH)) p->loud_at = now_ms();
-            for (int off = 0; got > 0 && off + FRAME <= got; off += FRAME) {
-                int at = (p->qhead + p->qlen) % QLEN;
-                if (p->qlen == QLEN) p->qhead = (p->qhead + 1) % QLEN; /* too far behind: drop the oldest */
-                else p->qlen++;
-                memcpy(p->q[at], pcm + off * CH, sizeof p->q[at]);
-            }
+            if (p->sound) jitter_put(p->sound, (uint16_t)(b[2] << 8 | b[3]), (uint32_t)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7], frame, fn, now_exact());
         }
         pthread_mutex_unlock(&mu);
     }
@@ -817,25 +813,44 @@ static void set_video(const char *source) {
     say("{\"my_video\":\"%s\"}", on && video_thread_up ? source : "off");
 }
 
-/* everyone's queued 20 ms, mixed, to the speakers (the sound card sets the pace) */
+/* the mix as it is, or turned down as a whole while it is too loud: cutting
+ * the tops off would crackle. gain: what the last piece ended with */
+static void soften(const int32_t *in, int16_t *out, float *gain) {
+    int32_t top = 1;
+    for (int k = 0; k < FRAME * CH; k++) top = in[k] > top ? in[k] : -in[k] > top ? -in[k] : top;
+    float to = *gain + 0.02f, most = 32000.0f / (float)top; /* back up within a second */
+    to = to > 1 ? 1 : to;
+    to = to > most ? most : to;
+    for (int k = 0; k < FRAME; k++) {
+        float g = k < 240 ? *gain + (to - *gain) * (float)k / 240 : to;
+        for (int c = 0; c < CH; c++) {
+            float y = (float)in[k * CH + c] * g;
+            out[k * CH + c] = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
+        }
+    }
+    *gain = to;
+}
+
+/* everyone's next 20 ms, mixed, to the speakers (the sound card sets the pace) */
 static void *player(void *arg) {
     (void)arg;
     pa_simple *out = pulse(PA_STREAM_PLAYBACK);
     int gen = atomic_load(&dev_gen);
     static int16_t mix[FRAME * CH];
     static int32_t acc[FRAME * CH];
+    static int16_t one[FRAME * CH];
+    float gain = 1;
     while (!atomic_load(&quit)) {
         memset(acc, 0, sizeof acc);
         pthread_mutex_lock(&mu);
         for (int i = 0; i < npeers; i++) {
             peer *p = &peers[i];
-            if (!p->qlen) continue;
-            for (int k = 0; k < FRAME * CH; k++) acc[k] += p->q[p->qhead][k];
-            p->qhead = (p->qhead + 1) % QLEN;
-            p->qlen--;
+            if (!p->sound || !jitter_get(p->sound, one, now_exact())) continue;
+            if (loud(one, FRAME * CH)) p->loud_at = now_ms();
+            for (int k = 0; k < FRAME * CH; k++) acc[k] += one[k];
         }
         pthread_mutex_unlock(&mu);
-        for (int k = 0; k < FRAME * CH; k++) mix[k] = acc[k] > 32767 ? 32767 : acc[k] < -32768 ? -32768 : (int16_t)acc[k];
+        soften(acc, mix, &gain);
         if (atomic_load(&deaf)) memset(mix, 0, sizeof mix);
         if (gen != atomic_load(&dev_gen)) {
             gen = atomic_load(&dev_gen);
@@ -1085,6 +1100,12 @@ static int ws_session(bool resume) {
                 fprintf(stderr, "voice: sent %ld, received %ld, decrypted %ld, waiting for keys %ld, video frames %ld ok / %ld not, video packets sent %ld\n",
                         atomic_load(&n_sent), atomic_load(&n_recv), atomic_load(&n_ok), atomic_load(&n_nokey), atomic_load(&n_vok), atomic_load(&n_vbad),
                         atomic_load(&n_vsent));
+            pthread_mutex_lock(&mu);
+            for (int i = 0; next_stats && i < npeers; i++) {
+                JitterStats q = peers[i].sound ? jitter_stats(peers[i].sound) : (JitterStats){0};
+                if (q.played) fprintf(stderr, "voice: speaker %d: played %ld, made up %ld, too late %ld, shortened %ld, waits %d ms\n", i, q.played, q.filled, q.late, q.sped, q.wait_ms);
+            }
+            pthread_mutex_unlock(&mu);
             vid_tick();
             next_stats = now + 10000;
         }
