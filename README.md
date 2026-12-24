@@ -107,8 +107,8 @@ Both need a CPU from 2013 on (x86-64-v3), the ALSA library (`libasound.so.2`;
 `alsa-lib` on Alpine; desktops have it) and PulseAudio or PipeWire for sound.
 
 ```sh
-tar xf underchat-0.3.0-linux-x86_64.tar.xz
-underchat-0.3.0-linux-x86_64/install.sh
+tar xf underchat-0.3.1-linux-x86_64.tar.xz
+underchat-0.3.1-linux-x86_64/install.sh
 chat
 ```
 
