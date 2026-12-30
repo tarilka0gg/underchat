@@ -54,10 +54,6 @@ pub fn socket_path() -> PathBuf {
     crate::accounts::data_dir().join("hub.sock")
 }
 
-fn net_from(s: &str) -> Option<Net> {
-    [Net::Telegram, Net::WhatsApp, Net::Discord].into_iter().find(|n| crate::accounts::net_key(*n) == s)
-}
-
 // ---------------------------------------------------------------- window side
 
 /// A window's line to the hub.
@@ -618,7 +614,7 @@ pub fn serve() -> std::io::Result<()> {
                             }
                             continue;
                         }
-                        let (Some(net), Some(dir)) = (v["net"].as_str().and_then(net_from), v["dir"].as_str().map(PathBuf::from)) else { continue };
+                        let (Some(net), Some(dir)) = (v["net"].as_str().and_then(crate::accounts::net_from), v["dir"].as_str().map(PathBuf::from)) else { continue };
                         runs += 1;
                         let start = v["start"].clone();
                         match spawn(&account, runs, net, &dir, &start) {

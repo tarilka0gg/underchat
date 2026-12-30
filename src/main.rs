@@ -1,4 +1,4 @@
-//! chat: Telegram, WhatsApp and Discord in one terminal window.
+//! chat: Telegram, WhatsApp, Discord, Reddit and Viber in one terminal window.
 //! Looks like yt/mcli; pictures will come through underlay.
 
 mod accounts;
@@ -39,7 +39,6 @@ use text::{fit, wrap};
 use ui::{ACCENT, DIM, INPUT_BG, SELECT_BG};
 use underlay::term;
 
-const TABS: [&str; 4] = ["All", "Telegram", "WhatsApp", "Discord"];
 /// Chats above and below the selected one whose messages are asked ahead.
 const PREFETCH_CHATS: usize = 3;
 /// Newest messages of a loaded chat whose pictures are fetched ahead.
@@ -352,8 +351,11 @@ const REACTIONS: [&str; 16] = ["👍", "❤", "🔥", "🥰", "👏", "😁", "�
 /// The reaction bar (`e`) for one message.
 struct Reacting {
     msg: String,
+    /// None yet: Reddit's own are only known from its helper.
     choices: Vec<String>,
     sel: usize,
+    /// The network has reactions of its own, and only those.
+    own: bool,
 }
 
 /// A helper's media object (messages, picker items).
@@ -517,7 +519,8 @@ struct App {
     /// selected then (account, id). Sorting once for a run of them, not for
     /// each: hundreds come at the start.
     unsorted: Option<Option<look::Row>>,
-    tab: usize,
+    /// The network whose chats the list shows (None: all of them).
+    tab: Option<Net>,
     /// Index into `visible()`.
     sel: usize,
     focus: Focus,
@@ -703,7 +706,7 @@ impl App {
         App {
             chats: Vec::new(),
             unsorted: None,
-            tab: 0,
+            tab: None,
             sel: 0,
             focus: Focus::List,
             draft: text::Draft::default(),
@@ -789,21 +792,31 @@ impl App {
         }
     }
 
-    fn tab_net(&self) -> Option<Net> {
-        [None, Some(Net::Telegram), Some(Net::WhatsApp), Some(Net::Discord)][self.tab]
+    /// The tabs: all, then the networks; Reddit and Viber have one once
+    /// there is an account.
+    fn tabs(&self) -> Vec<Option<Net>> {
+        let shown = |n: &Net| !matches!(n, Net::Reddit | Net::Viber) || self.accounts.iter().any(|a| a.net == *n);
+        std::iter::once(None).chain(Net::ALL.into_iter().filter(shown).map(Some)).collect()
+    }
+
+    /// The tab `by` places further.
+    fn next_tab(&mut self, by: isize) {
+        let tabs = self.tabs();
+        let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
+        self.switch_tab((at + by).rem_euclid(tabs.len() as isize) as usize);
     }
 
     /// The one account whose chats the list shows: the one `A` picked, or
     /// the first of this tab's network.
     fn only_account(&self) -> Option<&str> {
-        let on_tab = |a: &&accounts::Account| self.tab_net().is_none_or(|n| n == a.net);
+        let on_tab = |a: &&accounts::Account| self.tab.is_none_or(|n| n == a.net);
         let picked = self.config.account.as_deref().and_then(|id| self.accounts.iter().filter(on_tab).find(|a| a.id == id));
         picked.or_else(|| self.accounts.iter().find(on_tab)).map(|a| a.id.as_str())
     }
 
     /// `A`: the next account of this tab's network.
     fn next_account(&mut self) {
-        let ids: Vec<String> = self.accounts.iter().filter(|a| self.tab_net().is_none_or(|n| n == a.net)).map(|a| a.id.clone()).collect();
+        let ids: Vec<String> = self.accounts.iter().filter(|a| self.tab.is_none_or(|n| n == a.net)).map(|a| a.id.clone()).collect();
         if ids.len() < 2 {
             self.say("only one account here (a adds another)");
             return;
@@ -823,7 +836,7 @@ impl App {
     }
 
     fn visible(&self) -> Vec<usize> {
-        let net = self.tab_net();
+        let net = self.tab;
         let only = self.only_account();
         let filter = self.search.as_deref().unwrap_or(&self.filter).to_lowercase();
         let pass = |i: usize| {
@@ -1123,13 +1136,15 @@ impl App {
                 let ok = match ch.net {
                     Net::Telegram => ch.parent.is_none() && !ch.id.starts_with('-') && ch.id.parse::<i64>().is_ok(),
                     Net::Discord => ch.voice || (ch.parent.is_none() && !ch.id.starts_with('g')),
-                    Net::WhatsApp => false,
+                    Net::WhatsApp | Net::Reddit | Net::Viber => false,
                 };
                 if !ok {
                     self.say(match ch.net {
                         Net::Telegram => "calls go to one person: open their chat",
                         Net::Discord => "calls: DMs, group DMs and 🔊 voice channels",
                         Net::WhatsApp => "WhatsApp calls aren't possible here",
+                        Net::Reddit => "Reddit has no calls",
+                        Net::Viber => "Viber calls aren't possible here: the phone rings",
                     });
                     return true;
                 }
@@ -1648,7 +1663,7 @@ impl App {
     fn add_account(&mut self, net: Net) {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let id = format!("{}-{secs}", accounts::net_key(net));
-        self.accounts.push(Account { id: id.clone(), net, name: String::new(), user: String::new(), state: State::Starting, saved: false });
+        self.accounts.push(Account { id: id.clone(), net, name: String::new(), user: String::new(), state: State::Starting, saved: false, news: String::new() });
         let mut l = Login::new(&id, net, Step::Method);
         l.step = Step::Waiting("connecting…", Box::new(Step::Method));
         self.screen = Screen::Login(l);
@@ -1709,12 +1724,15 @@ impl App {
         }
         self.methods.remove(id);
         self.chats.retain(|c| c.account != id);
+        if !self.tabs().contains(&self.tab) {
+            self.tab = None;
+        }
         self.sel = 0;
     }
 
     fn accounts_key(&mut self, k: Key) {
         let Screen::Accounts(sel, confirm) = self.screen else { return };
-        let rows = self.accounts.len() + 3;
+        let rows = self.accounts.len() + Net::ALL.len();
         let mut confirm_next = false;
         match k {
             Key::Esc | Key::Char('q') if !self.accounts.is_empty() => self.screen = Screen::Chats,
@@ -1722,10 +1740,15 @@ impl App {
             Key::Down | Key::Char('j') => self.screen = Screen::Accounts((sel + 1).min(rows - 1), false),
             Key::Enter => {
                 if sel >= self.accounts.len() {
-                    self.add_account([Net::Telegram, Net::WhatsApp, Net::Discord][sel - self.accounts.len()]);
+                    self.add_account(Net::ALL[sel - self.accounts.len()]);
                 } else if self.accounts[sel].state != State::Ready {
                     let id = self.accounts[sel].id.clone();
                     self.relogin(&id);
+                }
+            }
+            Key::Char('h') if self.accounts.get(sel).is_some_and(|a| a.net == Net::Viber && a.state == State::Ready) => {
+                if let Some(h) = self.helpers.get_mut(&self.accounts[sel].id) {
+                    h.cmd("old_chats");
                 }
             }
             Key::Char('d') if sel < self.accounts.len() => {
@@ -1811,7 +1834,24 @@ impl App {
         let s = |k: &str| body[k].as_str().map(str::to_string);
         match body["ev"].as_str() {
             Some("error") => self.login_error(&id, s("text").unwrap_or_default()),
-            Some("log") => self.say(s("text").unwrap_or_default()),
+            Some("log") => {
+                let text = s("text").unwrap_or_default();
+                if let Some(a) = self.account(&id) {
+                    a.news = text.clone();
+                }
+                self.say(text);
+            }
+            // there are older messages now than when the chats were loaded
+            Some("history_new") => {
+                for c in self.chats.iter_mut().filter(|c| c.account == id) {
+                    c.unload();
+                }
+                if let Some(c) = self.current().filter(|&c| self.chats[c].account == id) {
+                    self.scroll = 0;
+                    self.load_history(c, false);
+                }
+                self.prefetch_near();
+            }
             Some("restarting") => {
                 // it crashed: the hub starts it again, and it says all anew
                 let secs = body["seconds"].as_u64().unwrap_or(0);
@@ -1923,12 +1963,15 @@ impl App {
                 let emojis: Vec<String> = body["emojis"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(str::to_string)).collect();
                 let mut seen = HashSet::new();
                 let emojis: Vec<String> = emojis.into_iter().filter(|e| seen.insert(e.clone())).collect();
-                if let Some(r) = self.reacting.as_mut().filter(|r| body["for"].as_str() == Some(r.msg.as_str()))
-                    && !emojis.is_empty()
-                {
-                    let keep = r.choices.get(r.sel).cloned();
-                    r.choices = emojis;
-                    r.sel = keep.and_then(|k| r.choices.iter().position(|c| *c == k)).unwrap_or(0);
+                if let Some(r) = self.reacting.as_mut().filter(|r| body["for"].as_str() == Some(r.msg.as_str())) {
+                    if !emojis.is_empty() {
+                        let keep = r.choices.get(r.sel).cloned();
+                        r.choices = emojis;
+                        r.sel = keep.and_then(|k| r.choices.iter().position(|c| *c == k)).unwrap_or(0);
+                    } else if r.own {
+                        self.reacting = None;
+                        self.say("Reddit has its own reactions, and none was seen in your chats yet: once somebody uses one, it is here too");
+                    }
                 }
             }
             Some("call") => {
@@ -2374,9 +2417,9 @@ impl App {
             Key::Char('G') | Key::End => self.pick(n.saturating_sub(1)),
             Key::CtrlU => self.pick(self.sel.saturating_sub(page / 2)),
             Key::CtrlD => self.pick((self.sel + page / 2).min(n.saturating_sub(1))),
-            Key::Char(c @ '1'..='4') => self.switch_tab(c as usize - '1' as usize),
-            Key::Tab => self.switch_tab((self.tab + 1) % TABS.len()),
-            Key::BackTab => self.switch_tab((self.tab + TABS.len() - 1) % TABS.len()),
+            Key::Char(c @ '1'..='6') => self.switch_tab(c as usize - '1' as usize),
+            Key::Tab => self.next_tab(1),
+            Key::BackTab => self.next_tab(-1),
             Key::Char('/' | 's') => self.search = Some(self.filter.clone()),
             Key::Char('r') => self.reload(),
             Key::Char('z') => self.next_scale(),
@@ -2892,11 +2935,12 @@ impl App {
         let Some(m) = self.picked_message() else { return };
         let msg = m.id.clone();
         let Some(c) = self.current() else { return };
-        let (account, chat) = (self.chats[c].account.clone(), self.chats[c].id.clone());
+        let (account, chat, own) = (self.chats[c].account.clone(), self.chats[c].id.clone(), self.chats[c].net == Net::Reddit);
         if let Some(h) = self.helpers.get_mut(&account) {
             h.send(json!({ "cmd": "reaction_choices", "chat": chat, "message": msg }));
         }
-        self.reacting = Some(Reacting { msg, choices: REACTIONS.iter().map(|s| s.to_string()).collect(), sel: 0 });
+        let choices = if own { Vec::new() } else { REACTIONS.iter().map(|s| s.to_string()).collect() };
+        self.reacting = Some(Reacting { msg, choices, sel: 0, own });
     }
 
     fn react_key(&mut self, k: Key) {
@@ -2918,7 +2962,8 @@ impl App {
                 }
             }
             Key::Enter | Key::Char(' ') => {
-                let (msg, e) = (r.msg.clone(), r.choices.get(r.sel).cloned().unwrap_or_default());
+                let Some(e) = r.choices.get(r.sel).cloned() else { return };
+                let msg = r.msg.clone();
                 self.reacting = None;
                 self.react_on(&msg, &e);
             }
@@ -2930,6 +2975,10 @@ impl App {
     fn react(&mut self, emoji: &str) {
         let Some(m) = self.picked_message() else { return };
         let msg = m.id.clone();
+        if self.current().is_some_and(|c| self.chats[c].net == Net::Reddit) {
+            self.say("Reddit has its own reactions: e shows them");
+            return;
+        }
         self.react_on(&msg, emoji);
     }
 
@@ -3155,6 +3204,7 @@ impl App {
     }
 
     fn switch_tab(&mut self, tab: usize) {
+        let Some(&tab) = self.tabs().get(tab) else { return };
         self.tab = tab;
         if self.looking_for() {
             self.look_again();
@@ -4927,24 +4977,30 @@ impl App {
         for (md, skip, shown, row, cols, rows) in pics {
             self.draw_pic(out, &account, &md, (hist_x - 1 + gutter) as u16, (row - 1) as u16, (cols, rows), skip, shown);
         }
-        // custom emoji in reactions: their stickers, asked for once
+        let at = emoji_spots.into_iter().filter(|s| (start..end).contains(&s.0)).map(|(li, x, id)| (top + (li - start), hist_x - 1 + gutter + x, id)).collect();
+        self.draw_custom_emoji(out, &account, at);
+    }
+
+    /// Custom emoji (reactions) at (1-based row, 0-based column, id): their
+    /// stickers, asked for once.
+    fn draw_custom_emoji(&mut self, out: &mut Vec<u8>, account: &str, at: Vec<(usize, usize, String)>) {
+        let w = self.avatar_cols(1);
         let mut ask: Vec<String> = Vec::new();
-        for (li, x, id) in emoji_spots.into_iter().filter(|s| (start..end).contains(&s.0)) {
-            let row = top + (li - start);
-            match self.custom_emoji.get(&(account.clone(), id.clone())).cloned() {
+        for (row, x, id) in at {
+            match self.custom_emoji.get(&(account.to_string(), id.clone())).cloned() {
                 Some(md) => {
                     let anim = md.anim.as_ref().map(|(f, fmt)| (f.as_str(), fmt.as_str(), (md.w, md.h)));
-                    self.draw_moving(out, &account, &md.file, anim, false, (hist_x - 1 + gutter + x) as u16, (row - 1) as u16, (emoji_w, 1), 0, 1);
+                    self.draw_moving(out, account, &md.file, anim, false, x as u16, (row - 1) as u16, (w, 1), 0, 1);
                 }
                 None => {
-                    if self.asked_ctx.insert((account.clone(), id.clone(), "emoji".into())) {
+                    if self.asked_ctx.insert((account.to_string(), id.clone(), "emoji".into())) {
                         ask.push(id);
                     }
                 }
             }
         }
         if !ask.is_empty()
-            && let Some(h) = self.helpers.get_mut(&account)
+            && let Some(h) = self.helpers.get_mut(account)
         {
             h.send(json!({ "cmd": "custom_emoji", "ids": ask.join(",") }));
         }
@@ -5371,11 +5427,12 @@ impl App {
         let mut bar = String::from("\x1b[1;1H ");
         self.hits.tabs.clear();
         let mut x = 2;
-        for (i, name) in TABS.iter().enumerate() {
+        for (i, tab) in self.tabs().into_iter().enumerate() {
+            let name = tab.map_or("All", Net::name);
             let w = format!("{} {name}", i + 1).width();
             self.hits.tabs.push((x, x + w));
             x += w + 3;
-            if i == self.tab {
+            if tab == self.tab {
                 bar.push_str(&format!("\x1b[1m{ACCENT}{} {name}\x1b[0m   ", i + 1));
             } else {
                 bar.push_str(&format!("{DIM}{} {name}\x1b[0m   ", i + 1));
@@ -5704,18 +5761,29 @@ impl App {
                     extra.push(line);
                 }
             }
+            // pictures of the network's own reactions in the bar
+            let mut bar_pics: Vec<(usize, usize, String)> = Vec::new();
+            let pic_w = usize::from(self.avatar_cols(1));
             if let Some(r) = &self.reacting {
                 let mut bar = format!("{ACCENT}react ›\x1b[39m ");
                 let mut used = 8;
                 // the picked one in view: start from where it fits
                 let first = r.sel.saturating_sub((hist_w / 5).saturating_sub(2));
+                if r.choices.is_empty() {
+                    bar.push_str(&format!("{DIM}…\x1b[0m"));
+                }
                 for (i, e) in r.choices.iter().enumerate().skip(first) {
-                    used += text::as_emoji(e).width() + 2;
+                    let at = used + 1;
+                    let custom = e.strip_prefix("custom:");
+                    let e = custom.map_or_else(|| text::as_emoji(e), |_| " ".repeat(pic_w));
+                    used += e.width() + 2;
                     if used + 4 > hist_w {
                         bar.push_str(&format!("{DIM}…\x1b[0m"));
                         break;
                     }
-                    let e = text::as_emoji(e);
+                    if let Some(id) = custom {
+                        bar_pics.push((extra.len(), at, id.to_string()));
+                    }
                     if i == r.sel {
                         bar.push_str(&format!("{REACT_MINE} {e} \x1b[0m"));
                     } else {
@@ -5755,6 +5823,10 @@ impl App {
                     spots.into_iter().map(move |(a, b, t)| (row, hist_x + a, hist_x + b, t))
                 })
                 .collect();
+            if !bar_pics.is_empty() {
+                let at = bar_pics.into_iter().map(|(i, x, id)| (input_row - extra.len() + i, hist_x - 1 + x, id)).collect();
+                self.draw_custom_emoji(out, &self.chats[ci].account.clone(), at);
+            }
             self.draw_history(out, ci, hist_x, hist_w, body.start, input_row - extra.len());
             let c = &self.chats[ci];
             // input line
@@ -6147,8 +6219,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("g / G", "first / last chat"),
             ("ctrl-u / ctrl-d", "half a page up / down"),
             ("/", "search: your chats at once, then people, @names, numbers, bots, groups, channels, messages and files on the networks"),
-            ("tab, enter", "in a search: the next kind; enter also looks through Discord's messages and for who has a number"),
-            ("1-4, tab", "tabs: All, Telegram, WhatsApp, Discord"),
+            ("tab, enter", "in a search: the next kind; enter also looks through Discord's messages, for who has a number and for a Reddit name"),
+            ("1-6, tab", "tabs: All, Telegram, WhatsApp, Discord; Reddit and Viber once there is an account"),
             ("r", "reload the chat's messages"),
             ("a", "accounts: add, log in, log out"),
             ("A", "the next account (the list shows one account at a time)"),
@@ -6684,7 +6756,7 @@ mod tests {
     }
 
     pub fn account(id: &str, net: Net) -> Account {
-        Account { id: id.into(), net, name: "Me".into(), user: "1".into(), saved: true, state: State::Ready }
+        Account { id: id.into(), net, name: "Me".into(), user: "1".into(), saved: true, state: State::Ready, news: String::new() }
     }
 
     /// A window with these accounts, no terminal, and the hub's end of its line.
@@ -6725,6 +6797,86 @@ mod tests {
         say(&mut app, face("bob.png", 10));
         assert!(!matches!(draw(&mut app), Shown::Drawn), "Ann's face shown for Bob");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_chats_of_viber_show_when_they_come() {
+        let (mut app, _hub) = window(vec![account("vb", Net::Viber)]);
+        let say = |app: &mut App, body: Value| app.on_event(Event { account: "vb".into(), body: Some(body) });
+        say(&mut app, json!({ "ev": "chat", "id": "1", "title": "Ann", "order": 5, "unread": 0 }));
+        say(&mut app, json!({ "ev": "message", "chat": "1", "id": "2", "time": 9, "from": "Ann", "sender": "1", "text": "new" }));
+        app.chats[0].history = History::Complete;
+        say(&mut app, json!({ "ev": "log", "text": "agree on the phone" }));
+        assert_eq!(app.accounts[0].news, "agree on the phone");
+        let mut page = Vec::new();
+        login::draw_accounts(&mut page, &app.accounts, 0, false, 80, 1);
+        let page = String::from_utf8(page).unwrap();
+        assert!(page.contains("agree on the phone") && page.contains("older chats"), "{page}");
+        say(&mut app, json!({ "ev": "history_new" }));
+        assert!(app.chats[0].history != History::Complete && app.chats[0].messages.is_empty());
+    }
+
+    #[test]
+    fn reddit_and_viber_have_a_tab_once_there_is_an_account() {
+        let (mut app, _hub) = window(vec![account("tg", Net::Telegram)]);
+        assert_eq!(app.tabs(), [None, Some(Net::Telegram), Some(Net::WhatsApp), Some(Net::Discord)]);
+        app.accounts.push(account("vb", Net::Viber));
+        assert_eq!(app.tabs().len(), 5);
+        app.next_tab(-1);
+        assert_eq!(app.tab, Some(Net::Viber));
+        // one more before it: still the same tab
+        app.accounts.push(account("rd", Net::Reddit));
+        assert_eq!((app.tab, app.tabs()[5]), (Some(Net::Viber), Some(Net::Viber)));
+        app.switch_tab(6);
+        assert_eq!(app.tab, Some(Net::Viber), "there is no seventh");
+        app.next_tab(1);
+        assert_eq!(app.tab, None);
+        app.switch_tab(5);
+        app.accounts.retain(|a| a.id != "vb");
+        app.drop_account("none");
+        assert_eq!(app.tab, None, "its account is gone");
+    }
+
+    #[test]
+    fn reddit_offers_only_its_own_reactions() {
+        let (mut app, hub) = window(vec![account("rd", Net::Reddit)]);
+        let mut hub = std::io::BufReader::new(hub);
+        let mut asked = |cmd: &str| loop {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut hub, &mut line).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["cmd"]["cmd"] == cmd {
+                return v["cmd"].clone();
+            }
+        };
+        let say = |app: &mut App, body: Value| app.on_event(Event { account: "rd".into(), body: Some(body) });
+        say(&mut app, json!({ "ev": "chat", "id": "!a", "title": "Anna", "order": 9 }));
+        app.pick(0);
+        app.open_chat();
+        say(&mut app, json!({ "ev": "message", "chat": "!a", "id": "$1", "from": "Anna", "text": "hi", "time": 5 }));
+        let draw = |app: &mut App| {
+            let mut out = Vec::new();
+            app.draw_screen(&mut out, term::Size { cols: 120, rows: 40, cell: Some((8, 16)) });
+            String::from_utf8_lossy(&out).to_string()
+        };
+        app.react("👍");
+        assert!(app.chats[0].messages[0].reactions.is_empty(), "👍 is none of Reddit's");
+        app.open_reactions();
+        assert!(!draw(&mut app).contains("🥰"));
+        app.react_key(Key::Enter);
+        assert!(app.reacting.is_some(), "nothing to put yet");
+        assert_eq!(asked("reaction_choices")["message"], "$1");
+        say(&mut app, json!({ "ev": "reaction_choices", "for": "$1", "emojis": ["custom:mxc://r/1", "custom:mxc://r/2"] }));
+        let shown = draw(&mut app);
+        assert!(!shown.contains("custom:"), "a name in place of a picture");
+        assert_eq!(asked("custom_emoji")["ids"], "mxc://r/1,mxc://r/2");
+        app.react_key(Key::Right);
+        app.react_key(Key::Enter);
+        assert_eq!(asked("react")["emoji"], "custom:mxc://r/2");
+        // none known: said, not an empty bar
+        app.open_reactions();
+        say(&mut app, json!({ "ev": "reaction_choices", "for": "$1", "emojis": [] }));
+        assert!(app.reacting.is_none());
     }
 
     /// Needs a display with a picture in its clipboard, e.g. Xvfb + xclip:

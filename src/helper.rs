@@ -50,6 +50,8 @@ fn binary(net: Net) -> PathBuf {
         Net::Telegram => "uc-telegram",
         Net::WhatsApp => "uc-whatsapp",
         Net::Discord => "uc-discord",
+        Net::Reddit => "uc-reddit",
+        Net::Viber => "uc-viber",
     };
     // next to `chat`, one level up (target/debug/chat with target/uc-*), then PATH
     if let Ok(exe) = std::env::current_exe() {

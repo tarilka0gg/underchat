@@ -86,7 +86,9 @@ fi
 tdlib=$(helpers/telegram/build-tdlib.sh)
 if ! done_ helpers; then
     make -s -C helpers OUT=$O TDLIB="$tdlib" DAVE=/cache/build/dave-prefix CC="cc -I$P/include -L$P/lib" LINK_CXX="c++ -L$P/lib"
-    (cd helpers/whatsapp && CGO_ENABLED=0 go build -trimpath -o $O/uc-whatsapp .)
+    for net in whatsapp reddit viber; do
+        (cd helpers/$net && CGO_ENABLED=0 go build -trimpath -o $O/uc-$net .)
+    done
     mark helpers
 fi
 if ! done_ tgcall; then
@@ -107,7 +109,7 @@ name=underchat-$version-linux-x86_64
 $musl && name=$name-musl
 D=/cache/$name
 rm -rf "$D" && mkdir -p "$D/lib" "$D/tools/fonts" "$D/licenses"
-for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp; do
+for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp uc-reddit uc-viber; do
     install -m755 $O/$f "$D/$f"
 done
 install -m755 helpers/discord/uc-captcha "$D/uc-captcha"

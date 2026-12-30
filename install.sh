@@ -13,8 +13,10 @@ echo "building TDLib (once; takes a while the first time)…"
 tdlib=$(helpers/telegram/build-tdlib.sh)
 echo "building the Telegram and Discord helpers…"
 make -s -C helpers OUT="$src/target/release" TDLIB="$tdlib"
-echo "building the WhatsApp helper…"
-(cd helpers/whatsapp && CGO_ENABLED=0 go build -trimpath -o "$src/target/release/uc-whatsapp" .)
+echo "building the WhatsApp, Reddit and Viber helpers…"
+for net in whatsapp reddit viber; do
+    (cd "helpers/$net" && CGO_ENABLED=0 go build -trimpath -o "$src/target/release/uc-$net" .)
+done
 echo "building the Telegram call engine…"
 # tgcalls (Telegram's call code) over the system tg_owt; fetched once
 helpers/telegram/call/fetch-tgcalls.sh
@@ -23,7 +25,7 @@ cmake --build "$src/target/tgcall" >/dev/null
 cp "$src/target/tgcall/uc-tgcall" "$src/target/release/uc-tgcall"
 
 mkdir -p "$dest"
-for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp; do
+for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp uc-reddit uc-viber; do
     # copy then rename, so a running chat keeps its old file
     cp "target/release/$f" "$dest/.$f.new"
     mv -f "$dest/.$f.new" "$dest/$f"

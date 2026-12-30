@@ -22,18 +22,32 @@ pub struct Account {
     pub state: State,
     /// Saved in accounts.json (set once a login has finished).
     pub saved: bool,
+    /// What its helper said last, for the accounts page.
+    pub news: String,
 }
 
+#[cfg(not(test))]
 fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
+#[cfg(not(test))]
+fn base_dir(var: &str, in_home: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(|| home().join(in_home), PathBuf::from)
+}
+
+/// The tests change settings and accounts: never the real ones.
+#[cfg(test)]
+fn base_dir(_: &str, in_home: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("underchat-tests-{}", std::process::id())).join(in_home)
+}
+
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from).join("underchat")
+    base_dir("XDG_CONFIG_HOME", ".config").join("underchat")
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME").map_or_else(|| home().join(".local/share"), PathBuf::from).join("underchat")
+    base_dir("XDG_DATA_HOME", ".local/share").join("underchat")
 }
 
 pub fn net_key(n: Net) -> &'static str {
@@ -41,11 +55,13 @@ pub fn net_key(n: Net) -> &'static str {
         Net::Telegram => "telegram",
         Net::WhatsApp => "whatsapp",
         Net::Discord => "discord",
+        Net::Reddit => "reddit",
+        Net::Viber => "viber",
     }
 }
 
-fn net_from(s: &str) -> Option<Net> {
-    [Net::Telegram, Net::WhatsApp, Net::Discord].into_iter().find(|&n| net_key(n) == s)
+pub fn net_from(s: &str) -> Option<Net> {
+    Net::ALL.into_iter().find(|&n| net_key(n) == s)
 }
 
 impl Account {
@@ -66,6 +82,7 @@ pub fn load() -> Vec<Account> {
                 user: a["user"].as_str().unwrap_or("").to_string(),
                 state: State::Starting,
                 saved: true,
+                news: String::new(),
             })
         })
         .collect()
@@ -105,4 +122,16 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     std::io::Write::write_all(&mut f, text.as_bytes())?;
     std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tests_stay_out_of_the_real_folders() {
+        for dir in [config_dir(), data_dir()] {
+            assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        }
+    }
 }

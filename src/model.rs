@@ -5,14 +5,21 @@ pub enum Net {
     Telegram,
     WhatsApp,
     Discord,
+    Reddit,
+    Viber,
 }
 
 impl Net {
+    /// In the order the window lists them.
+    pub const ALL: [Net; 5] = [Net::Telegram, Net::WhatsApp, Net::Discord, Net::Reddit, Net::Viber];
+
     pub fn name(self) -> &'static str {
         match self {
             Net::Telegram => "Telegram",
             Net::WhatsApp => "WhatsApp",
             Net::Discord => "Discord",
+            Net::Reddit => "Reddit",
+            Net::Viber => "Viber",
         }
     }
 }

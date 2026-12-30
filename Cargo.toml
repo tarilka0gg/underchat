@@ -1,9 +1,9 @@
 [package]
 name = "underchat"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Telegram, WhatsApp and Discord in one terminal window, drawn with underlay"
+description = "Telegram, WhatsApp, Discord, Reddit chat and Viber in one terminal window, drawn with underlay"
 license = "MIT"
 repository = "https://github.com/tarilka0gg/underchat"
 readme = "README.md"

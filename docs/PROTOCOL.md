@@ -1,6 +1,7 @@
 # chat ⇄ helper protocol (v0: login)
 
-Each network helper (`uc-telegram`, `uc-whatsapp`, `uc-discord`) is a child
+Each network helper (`uc-telegram`, `uc-whatsapp`, `uc-discord`, `uc-reddit`,
+`uc-viber`) is a child
 process of `chat`. It reads commands on stdin and writes events on stdout,
 one JSON object per line (UTF-8, no raw newlines inside a line). It writes logs
 to stderr, which `chat` sends to `<dir>/helper.log`. A helper never touches the
@@ -14,10 +15,10 @@ its session there (TDLib database, whatsmeow sqlite, Discord token file).
 | cmd | fields | meaning |
 |---|---|---|
 | `start` | Telegram only: `api_id` (int), `api_hash` (str) | First command. The helper opens its session and reports an `auth` event. |
-| `login` | `method`: `"qr"`, `"phone"` or (Telegram) `"bot"`; `phone` (str, with "+") when the method is phone, `token` when it is bot | Begin login. Discord: `qr` (the desktop app's remote-auth gateway; the code rotates every few minutes) or anything else for the method picker. |
+| `login` | `method`: `"qr"`, `"phone"` or (Telegram) `"bot"`; `phone` (str, with "+") when the method is phone, `token` when it is bot | Begin login. Discord: `qr` (the desktop app's remote-auth gateway; the code rotates every few minutes) or anything else for the method picker. Reddit: `browser` (the cookie of a browser of this computer). Viber: `qr`. |
 | `code` | `value` | Telegram login code. |
 | `password` | `value` | Telegram 2FA password. |
-| `token` | `value` | Discord token. |
+| `token` | `value` | Discord token, Reddit cookie. |
 | `logout` | | Log out and wipe the session. Ends with `auth` `logged_out`. |
 | `quit` | | Close cleanly and exit 0. |
 
@@ -367,3 +368,45 @@ a window shows. The hub sends `{"ev":"notify","of":{the message or call}}` to th
 window used last, unless the chat is open in one with the keyboard or the message
 is older than 5 minutes. That window shows it over D-Bus
 (org.freedesktop.Notifications), see src/notify.rs.
+
+## Reddit (uc-reddit, 2026-12-29)
+
+- Reddit's chat is a Matrix server (matrix.redditspace.com). The chat page of
+  reddit.com, loaded with the browser's `reddit_session` cookie, has a key for
+  it that is good for a day; the helper fetches a new one before it ends.
+  Cookie and key are in `<dir>/session.json` (0600). Log out forgets them here
+  and tells Reddit nothing: that would sign the browser out too.
+- Chats are rooms (`!id:reddit.com`), messages events (`$id`), people
+  `@t2_id:reddit.com`. A chat with somebody new is `new:<person>` until the
+  first message makes the room. Requests are chats titled `… (request)`:
+  writing into one accepts it, reading does not.
+- `edit` is an error: Reddit has none. Reactions are `custom:<mxc address>`;
+  `reaction_choices` has those seen so far, and may be empty.
+- File ids: `u:<address>`, `a:<person>`, `e:<reaction>`.
+
+## Viber (uc-viber, 2026-12-29)
+
+- A linked computer, as Viber for Linux is: the phone stays signed in and both
+  get everything. Messages are end-to-end encrypted for each device; the
+  account's keys, sessions and messages are in `<dir>/viber.db` (0600).
+- `need_login` has `["qr"]`; `qr` links are `viber://auth?…`. `log` events say
+  when the code was scanned. When the phone unlinks the computer: `error`, then
+  `need_login`.
+- Messages from before linking are only on the phone. Once after linking, and
+  for the command `{"cmd":"old_chats"}`, the phone is asked for them; `log`
+  events say that its owner has to agree there, and how far it is. When they
+  are stored: `{"ev":"history_new"}`, and `chat` loads the histories anew.
+  They come without `message` events. Until then `history` ends with a `note`.
+- Chats are member ids, groups `g<number>`; messages are the server's tokens,
+  numbers that grow with time (`out-…` until sent, then `replaces`).
+- A message no key is here for shows as such, is asked for again, and is
+  replaced when it comes (the same id). It notifies at once when it comes, or
+  after 30 s when it does not.
+- After a lost connection the same encrypted bytes go out again, under the same
+  number. What was still `sending` when the helper ended is `failed` at the
+  next start: it may have got there, so nothing is sent twice by itself.
+- File ids: `m:<chat>|<message>` a file, `t:<chat>|<message>` its small picture,
+  `p:person|group|community:<id>`, `s:<sticker>`, `u:<address>` a GIF (only of
+  giphy.com, tenor.com and viber.com).
+- Not there: calls (they ring on the phone), stickers and voice messages to
+  send, making groups and polls, the phone's mutes.

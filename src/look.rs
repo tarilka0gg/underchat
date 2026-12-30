@@ -608,10 +608,12 @@ impl App {
         let nets: Vec<Net> = self.look_accounts().iter().filter_map(|a| self.accounts.iter().find(|x| x.id == *a)).map(|a| a.net).collect();
         let w = &self.look.words;
         let number = w.chars().filter(char::is_ascii_digit).count() >= 7 && w.chars().all(|c| c.is_ascii_digit() || "+-() .".contains(c));
-        if number && nets.iter().any(|n| *n != Net::Discord) {
+        if number && nets.iter().any(|n| !matches!(n, Net::Discord | Net::Reddit)) {
             Some("who has this number")
         } else if nets.contains(&Net::Discord) {
             Some("Discord messages too")
+        } else if nets.contains(&Net::Reddit) && !w.contains(' ') {
+            Some("who has this name on Reddit")
         } else {
             None
         }
@@ -910,7 +912,7 @@ mod tests {
         r.say("t1", json!({ "ev": "chat", "id": "5", "title": "News one", "order": 9 }));
         r.say("t2", json!({ "ev": "chat", "id": "6", "title": "News two", "order": 8 }));
         for (a, own) in [("t1", "News one"), ("t2", "News two")] {
-            assert_eq!(r.app.tab, 0, "the All tab");
+            assert_eq!(r.app.tab, None, "the All tab");
             r.keys("/news");
             r.app.look.due = Some(Instant::now());
             r.asked();

@@ -2,8 +2,8 @@
 
 # underchat
 
-Telegram, WhatsApp and Discord in one terminal window, with pictures,
-stickers, GIFs and calls. The command is `chat`.
+Telegram, WhatsApp, Discord, Reddit chat and Viber in one terminal window,
+with pictures, stickers, GIFs and calls. The command is `chat`.
 
 ![A tour: Telegram chats, a poll, WhatsApp, a GIF playing in Discord](assets/screens/tour.gif)
 
@@ -14,9 +14,9 @@ follow [ytcli](https://github.com/tarilka0gg/ytcli), and the keys work in any
 keyboard layout.
 
 > **Unofficial.** underchat is not made by or affiliated with Telegram,
-> WhatsApp (Meta) or Discord. WhatsApp and Discord do not allow third-party
-> clients: using one can get an account limited or banned. Use it at your own
-> risk.
+> WhatsApp (Meta), Discord, Reddit or Viber. WhatsApp, Discord and Viber do not
+> allow third-party clients, and Reddit has no chat interface for them: using
+> one can get an account limited or banned. Use it at your own risk.
 
 ## Screenshots
 
@@ -46,8 +46,8 @@ zoom and the Game of Life, drawn with ffmpeg. Taken in Ghostty.</sub>
 
 ## What it does
 
-- **All accounts in one list.** Tabs for All, Telegram, WhatsApp and Discord;
-  several accounts per network. Groups' topics and Discord servers' channels
+- **All accounts in one list.** Tabs for All and each network (Reddit and Viber
+  once you add an account); several accounts per network. Groups' topics and Discord servers' channels
   and threads fold under their row.
 - **Messages.** Write, answer, edit, delete, react, @mention, send files and
   clipboard pictures; forwards show where they came from. Polls, bot buttons and keyboards, inline bots
@@ -64,6 +64,13 @@ zoom and the Game of Life, drawn with ffmpeg. Taken in Ghostty.</sub>
   call view goes one further and removes other people near you too, keeping
   only your voice (`N` records it once, 3 seconds, kept on your computer). All
   of it runs locally; the second takes about half a processor core.
+- **Reddit** is its chat: direct messages, group chats, chat channels and
+  requests, not the posts. No editing (Reddit has none), and its own picture
+  reactions: the ones seen in your chats are offered.
+- **Viber** is a computer linked to your phone: end-to-end encrypted chats and
+  groups, communities, photos, videos, files, GIFs, polls, reactions, edits,
+  disappearing messages. The chats from before linking come from the phone,
+  once you agree there. Calls ring on the phone; missed ones are shown.
 - **Notifications.** New messages and calls through the desktop's own
   notifications, one per chat, by the mute settings each network has already.
   None for the chat you are looking at; it goes away when the chat is read,
@@ -86,6 +93,8 @@ for every window you open.
 | `uc-tgcall` | C++ | [tgcalls](https://github.com/TelegramMessenger/tgcalls) over tg_owt (WebRTC) |
 | `uc-tgs` | C | rlottie (animated stickers) |
 | `uc-whatsapp` | Go | [whatsmeow](https://github.com/tulir/whatsmeow) |
+| `uc-reddit` | Go | Reddit's Matrix chat server |
+| `uc-viber` | Go | the protocol as [Nova](https://github.com/damjankakak3/nova) found it out (see [NOTICE](helpers/viber/NOTICE)) |
 | `uc-discord`, `uc-dcvoice` | C | libcurl; [libdave](https://github.com/discord/libdave), Opus, libsodium, FFmpeg for calls; microphone: [RNNoise](https://github.com/xiph/rnnoise), [VoxLock](https://github.com/arbazsiddiqui/voxlock) on ONNX Runtime |
 
 The helpers speak JSON lines over stdin/stdout: see [docs/PROTOCOL.md](docs/PROTOCOL.md).
@@ -107,8 +116,8 @@ Both need a CPU from 2013 on (x86-64-v3), the ALSA library (`libasound.so.2`;
 `alsa-lib` on Alpine; desktops have it) and PulseAudio or PipeWire for sound.
 
 ```sh
-tar xf underchat-0.3.1-linux-x86_64.tar.xz
-underchat-0.3.1-linux-x86_64/install.sh
+tar xf underchat-0.4.0-linux-x86_64.tar.xz
+underchat-0.4.0-linux-x86_64/install.sh
 chat
 ```
 
@@ -137,7 +146,8 @@ Linux only. You need:
 The first run also builds TDLib and libdave into `~/.cache/underchat-build`,
 which takes a while; later runs reuse them.
 
-`cargo test` (needs Python 3), `go test` in `helpers/whatsapp` and `make -C helpers check` (the C
+`cargo test` (needs Python 3), `go test` in `helpers/whatsapp`,
+`helpers/reddit` and `helpers/viber`, and `make -C helpers check` (the C
 helpers against stand-ins for Telegram and Discord, with memory checks) run
 without an account.
 
@@ -150,7 +160,13 @@ Alpine 3.24.
 
 `a` opens the accounts page. Each network signs in with a QR code you scan in
 its phone app, or: Telegram and WhatsApp with your phone number and the code
-they send, Discord with a token.
+they send, Discord with a token. Reddit has no code: it takes the login of a
+browser where you are signed in (Firefox and its relatives), or the
+`reddit_session` cookie you paste. For Viber keep the app open on the phone until
+the computer is linked; to end it, log out here and remove the computer in the
+phone app's settings (Account). The phone then asks whether to give the computer
+the older chats: keep Viber open there until they have come. `h` on the account
+in the accounts page asks again.
 
 Telegram needs an app id: get your own at <https://my.telegram.org> and put
 `<api_id> <api_hash>` into `~/.config/underchat/telegram-app` (or set
@@ -177,7 +193,8 @@ echo "build done" | chat --cli send telegram-1766200000 12345 -
 [docs/PROTOCOL.md](docs/PROTOCOL.md) (message ids for `--before` too). `send`
 ends with 0 only once the network has the message; errors go to stderr, with
 status 1. Without a CHAT, `search` looks in all of them. Telegram searches on
-its servers, WhatsApp in what this computer has, Discord in the newest messages
+its servers, WhatsApp and Viber in what this computer has, Reddit in what was
+read here, Discord in the newest messages
 (1000 of a chat; without a CHAT, 100 of each of the 10 newest direct chats).
 `chat --cli help` has the rest. After a command the sessions stay up for 90
 seconds, so the next one answers at once (`UC_LINGER=5` for less).
@@ -260,7 +277,7 @@ helpful agent, not a wall: a program that runs as you can read your files.
 | `i` | open and write |
 | `j` `k`, arrows | move |
 | `/` | search with the account shown (`A` switches): chats, people, @names, numbers, bots, groups, channels, messages, files; `tab` next kind, `enter` more (Discord messages, who has a number) |
-| `1`-`4`, `tab` | tabs |
+| `1`-`6`, `tab` | tabs |
 | `X` | leave the Telegram group or channel (asks first) |
 | `a` | accounts, `A` the next one |
 | `c` | call; answers a ringing call |
@@ -285,3 +302,4 @@ helpful agent, not a wall: a program that runs as you can read your files.
 
 MIT, see [LICENSE](LICENSE). The libraries it builds against keep their own
 licences (TDLib: Boost; tgcalls: LGPL-3.0; whatsmeow: MPL-2.0; libdave: MIT).
+The Viber helper is a port of Nova's protocol code (MIT).

@@ -139,6 +139,11 @@ impl Pic {
     }
 }
 
+/// By what is in the file: not every helper's files have a name that says.
+fn open_picture(path: &std::path::Path) -> Option<RgbaImage> {
+    Some(image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?.to_rgba8())
+}
+
 fn decode(job: &Job) -> Option<Pic> {
     let look = job.look();
     if let Some((format, size)) = &job.anim {
@@ -151,7 +156,7 @@ fn decode(job: &Job) -> Option<Pic> {
         let (frame, fine) = render(&first, &look);
         return Some(Pic { frame, delay_ms: (1000.0 / fps).round() as u64, fine, clips, clip_size, alpha, at: 0, look, layer_dropped: false });
     }
-    let mut img: RgbaImage = image::open(&job.path).ok()?.to_rgba8();
+    let mut img = open_picture(std::path::Path::new(&job.path))?;
     if job.round {
         round_mask(&mut img);
     }
@@ -739,6 +744,22 @@ impl Pics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_needs_no_name_that_says_what_it_is() {
+        let dir = std::env::temp_dir().join(format!("uc-noext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, f) in [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Gif, image::ImageFormat::WebP].into_iter().enumerate() {
+            // no ending, and a wrong one
+            for path in [dir.join(format!("ccd95bb{i}")), dir.join(format!("{i}.bin")), dir.join(format!("{i}w.png"))] {
+                image::DynamicImage::new_rgb8(6, 4).save_with_format(&path, f).unwrap();
+                assert_eq!(open_picture(&path).map(|p| p.dimensions()), Some((6, 4)), "{f:?} {}", path.display());
+            }
+        }
+        std::fs::write(dir.join("page"), "<html>").unwrap();
+        assert!(open_picture(&dir.join("page")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn mini_is_drawn_finer_over_the_whole_box() {

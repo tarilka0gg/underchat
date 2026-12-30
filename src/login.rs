@@ -1,5 +1,6 @@
 //! Accounts screen and the login steps: pick a network,
-//! then QR code or phone number (+ code, + 2FA password), or a Discord token.
+//! then QR code or phone number (+ code, + 2FA password), a Discord token, or
+//! the browser's Reddit login.
 
 use crate::accounts::{Account, State};
 use crate::input::Key;
@@ -48,12 +49,14 @@ pub enum Action {
     Send(serde_json::Value),
 }
 
-fn method_label(m: &str) -> &str {
+fn method_label(net: Net, m: &str) -> &str {
     match m {
+        "token" if net == Net::Reddit => "paste the login cookie",
         "qr" => "QR code — scan it with the phone app",
         "phone" => "phone number",
         "password" => "e-mail and password",
         "token" => "token (advanced)",
+        "browser" => "the login of your browser (Firefox, Zen, LibreWolf…)",
         "bot" => "bot token — sign in as a bot from @BotFather",
         _ => m,
     }
@@ -103,6 +106,10 @@ impl Login {
                     Some("qr") => {
                         self.wait("asking for a QR code…");
                         return Action::Send(json!({ "cmd": "login", "method": "qr" }));
+                    }
+                    Some("browser") => {
+                        self.wait("looking for your browser's login…");
+                        return Action::Send(json!({ "cmd": "login", "method": "browser" }));
                     }
                     Some("phone") => self.set_step(Step::Phone),
                     Some("password") => self.set_step(Step::Email),
@@ -154,7 +161,7 @@ impl Login {
                         return Action::Send(json!({ "cmd": "password", "value": self.field.clone() }));
                     }
                     Step::Token => {
-                        self.wait("checking the token…");
+                        self.wait(if self.net == Net::Reddit { "checking the cookie…" } else { "checking the token…" });
                         return Action::Send(match self.net {
                             Net::Telegram => json!({ "cmd": "login", "method": "bot", "token": v }),
                             _ => json!({ "cmd": "token", "value": v }),
@@ -198,7 +205,12 @@ impl Login {
                 t.push((*what).into());
                 ""
             }
-            Step::Method => "How do you want to log in?",
+            Step::Method => {
+                if net == Net::Reddit {
+                    t.push("This is Reddit's chat (direct messages, group chats and chat channels), not its posts. underchat uses the login of a browser where you are signed in to reddit.com: it reads that one cookie, keeps it on this computer and sends it to Reddit only.".into());
+                }
+                "How do you want to log in?"
+            }
             Step::Phone => {
                 t.push(format!("Your {} phone number, with the country code.", net.name()));
                 "Phone number"
@@ -208,6 +220,8 @@ impl Login {
                     Net::Telegram => "Open Telegram on your phone, go to Settings → Devices → Link Desktop Device, and scan this code.".into(),
                     Net::WhatsApp => "Open WhatsApp on your phone, go to Settings → Linked devices → Link a device, and scan this code.".into(),
                     Net::Discord => "Open Discord on your phone, go to the You tab → Settings (gear) → Scan QR Code, and scan this code.".into(),
+                    Net::Viber => "Open Viber on your phone, go to More → the QR icon at the top, and scan this code. The phone stays signed in; keep Viber open there until you are in here.".into(),
+                    Net::Reddit => String::new(), // it has no codes
                 });
                 ""
             }
@@ -230,12 +244,23 @@ impl Login {
                 "Password"
             }
             Step::Token => {
-                t.push("Paste your Discord token. To get it: log in at discord.com in the browser, press F12, open Network, reload, click a request to discord.com/api and copy its Authorization header.".into());
-                "Token"
+                if net == Net::Reddit {
+                    t.push("Paste Reddit's login cookie. To get it: log in at reddit.com in the browser, press F12, open Storage (in Chrome: Application) → Cookies → https://www.reddit.com and copy the value of reddit_session.".into());
+                    "Cookie"
+                } else {
+                    t.push("Paste your Discord token. To get it: log in at discord.com in the browser, press F12, open Network, reload, click a request to discord.com/api and copy its Authorization header.".into());
+                    "Token"
+                }
             }
         };
         if net == Net::Discord && matches!(self.step, Step::Method | Step::Qr(_) | Step::Email | Step::Token) {
             t.push("Using your own account in a third-party client breaks Discord's terms; the account can be banned.".into());
+        }
+        if net == Net::Reddit && matches!(self.step, Step::Method | Step::Token) {
+            t.push("Reddit has no chat interface for other apps: this one does what its website does, which Reddit may not like. The account can be limited or banned.".into());
+        }
+        if net == Net::Viber && matches!(self.step, Step::Method | Step::Qr(_)) {
+            t.push("Viber allows no other apps: this one links as Viber for Linux does. The account can be limited or banned.".into());
         }
         (t, ask)
     }
@@ -261,7 +286,7 @@ impl Login {
                 for (i, m) in self.methods.iter().enumerate() {
                     let picked = i == self.sel;
                     let (bg, mark) = if picked { (SELECT_BG, format!("{ACCENT}▌\x1b[39m")) } else { ("", " ".into()) };
-                    let _ = write!(out, "\x1b[{row};{x}H{bg}{mark} {}\x1b[0m", fit(method_label(m), w.saturating_sub(2)));
+                    let _ = write!(out, "\x1b[{row};{x}H{bg}{mark} {}\x1b[0m", fit(method_label(self.net, m), w.saturating_sub(2)));
                     row += 1;
                 }
             }
@@ -339,7 +364,7 @@ pub fn draw_accounts(out: &mut Vec<u8>, accounts: &[Account], sel: usize, confir
         let _ = write!(out, "\x1b[{row};{x}H{DIM}No accounts yet. Add one:\x1b[0m");
         row += 2;
     }
-    let adds = [Net::Telegram, Net::WhatsApp, Net::Discord];
+    let adds = Net::ALL;
     for i in 0..accounts.len() + adds.len() {
         let picked = i == sel;
         let (bg, mark) = if picked { (SELECT_BG, format!("{ACCENT}▌\x1b[39m")) } else { ("", " ".into()) };
@@ -360,8 +385,56 @@ pub fn draw_accounts(out: &mut Vec<u8>, accounts: &[Account], sel: usize, confir
         let _ = write!(out, "\x1b[{row};{x}H{bg}{mark} {line}\x1b[0m");
         row += 1;
     }
+    if let Some(a) = accounts.get(sel).filter(|a| a.state == State::Ready && !confirm) {
+        if a.net == Net::Viber {
+            row += 1;
+            let _ = write!(out, "\x1b[{row};{x}H{DIM}{}\x1b[0m", fit("h: get the older chats from the phone (it asks you there)", w));
+            row += 1;
+        }
+        for line in wrap(&a.news, w) {
+            let _ = write!(out, "\x1b[{row};{x}H{line}\x1b[0m");
+            row += 1;
+        }
+    }
     if confirm {
         row += 1;
         let _ = write!(out, "\x1b[{row};{x}H{ACCENT}press d again to log out and delete this account's data here\x1b[0m");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(l: &Login) -> String {
+        let mut out = Vec::new();
+        l.draw(&mut out, 100, 1, 60);
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[test]
+    fn reddit_signs_in_with_the_browser_or_its_cookie() {
+        let mut l = Login::new("rd", Net::Reddit, Step::Method);
+        l.methods = vec!["browser".into(), "token".into()];
+        let page = shown(&l);
+        assert!(page.contains("the login of your browser") && page.contains("paste the login cookie") && page.contains("banned"), "{page}");
+        let Action::Send(v) = l.key(Key::Enter) else { panic!("nothing sent") };
+        assert_eq!(v, serde_json::json!({ "cmd": "login", "method": "browser" }));
+        l.on_error("No Reddit login found".into());
+        assert!(l.step == Step::Method && shown(&l).contains("No Reddit login found"));
+        l.key(Key::Down);
+        l.key(Key::Enter);
+        l.key(Key::Paste(" abc \n".into()));
+        let page = shown(&l);
+        assert!(page.contains("reddit_session") && !page.contains("Discord") && !page.contains("abc"), "{page}");
+        let Action::Send(v) = l.key(Key::Enter) else { panic!("nothing sent") };
+        assert_eq!(v, serde_json::json!({ "cmd": "token", "value": "abc" }));
+    }
+
+    #[test]
+    fn viber_shows_its_code_and_the_risk() {
+        let link = format!("viber://auth?u={}&k={}.&r=1&v=2", "a".repeat(40), "k".repeat(43));
+        let page = shown(&Login::new("vb", Net::Viber, Step::Qr(link)));
+        assert!(page.contains("Open Viber on your phone") && page.contains("banned") && page.contains('▀'), "{page}");
     }
 }
