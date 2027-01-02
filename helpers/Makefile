@@ -12,7 +12,7 @@ TD_FLAGS = -I$(TDLIB)/include -L$(TDLIB)/lib -Wl,-rpath,'$$ORIGIN'
 TD_DEP = $(TDLIB)/lib/libtdjson.so
 endif
 
-all: $(OUT)/uc-telegram $(OUT)/uc-tgs $(OUT)/uc-discord $(OUT)/uc-dcvoice
+all: $(OUT)/uc-telegram $(OUT)/uc-tgs $(OUT)/uc-discord $(OUT)/uc-dcvoice $(OUT)/uc-wavoice
 
 $(OUT)/uc-telegram: telegram/uc-telegram.c telegram/tgchats.c telegram/tgchats.h telegram/tgcall.c telegram/tgcall.h common/uc.c common/uc.h $(TD_DEP)
 	@mkdir -p $(OUT)
@@ -42,6 +42,12 @@ $(OUT)/uc-dcvoice: discord/uc-dcvoice.c discord/dcvideo.c discord/dcvideo.h disc
 		-lcrypto -lcurl -lyyjson -lopus -lrnnoise -lsodium -lpulse-simple -lpulse -lpthread -lm -ldl -lavcodec -lavutil -lswscale
 	rm -f $(OUT)/uc-dcvoice.o $(OUT)/dcvideo.o $(OUT)/jitter.o $(OUT)/voice.o
 
+# WhatsApp calls: microphone and speakers (the call itself is in uc-whatsapp)
+$(OUT)/uc-wavoice: whatsapp/sound/uc-wavoice.c common/voice.c common/voice.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -isystem $$(common/get-voxlock.sh)/include -o $@ whatsapp/sound/uc-wavoice.c common/voice.c \
+		-lyyjson -lrnnoise -lpulse-simple -lpulse -lpthread -lm -ldl
+
 # the helpers on stand-ins for TDLib and Discord's servers, with the
 # compiler's memory and thread checks; never talks to the real ones
 SAN = $(CC) -std=c11 -g -O1 -Wall -Wextra -Wno-unused-parameter $(TD_FLAGS)
@@ -62,6 +68,6 @@ check:
 	rm -f $(OUT)/jitter.asan $(OUT)/uc-telegram.asan $(OUT)/uc-telegram.tsan $(OUT)/uc-discord.asan $(OUT)/uc-discord.plain
 
 clean:
-	rm -f $(OUT)/uc-telegram $(OUT)/uc-tgs $(OUT)/uc-discord $(OUT)/uc-dcvoice
+	rm -f $(OUT)/uc-telegram $(OUT)/uc-tgs $(OUT)/uc-discord $(OUT)/uc-dcvoice $(OUT)/uc-wavoice
 
 .PHONY: all check clean

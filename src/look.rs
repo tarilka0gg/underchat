@@ -905,6 +905,33 @@ mod tests {
     }
 
     #[test]
+    fn whatsapp_calls_go_to_one_person() {
+        let (app, hub) = window(vec![account("wa", Net::WhatsApp)]);
+        hub.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut r = Rig { app, hub: std::io::BufReader::new(hub) };
+        r.say("wa", json!({ "ev": "chat", "id": "1203@g.us", "title": "Family", "order": 9 }));
+        r.say("wa", json!({ "ev": "chat", "id": "1555@s.whatsapp.net", "title": "Ann", "order": 8 }));
+        let calls = |r: &mut Rig| r.asked().into_iter().map(|(_, c)| c).filter(|c| matches!(c["cmd"].as_str(), Some("call" | "answer" | "hangup" | "mute"))).collect::<Vec<_>>();
+        r.keys("c");
+        assert!(calls(&mut r).is_empty(), "no group calls");
+        r.keys("jc");
+        assert_eq!(calls(&mut r), [json!({ "cmd": "call", "chat": "1555@s.whatsapp.net" })]);
+        let call = |state: &str, incoming: bool| {
+            json!({ "ev": "call", "call": "C1", "chat": "1555@s.whatsapp.net", "who": "Ann", "incoming": incoming, "state": state,
+                "people": [{ "id": "me", "me": true }, { "id": "1555@s.whatsapp.net", "name": "Ann", "me": false }] })
+        };
+        r.say("wa", call("active", false));
+        assert!(r.screen().contains("Ann") && r.screen().contains("0:00"), "{}", r.screen());
+        r.keys("Mx");
+        assert_eq!(calls(&mut r), [json!({ "cmd": "mute", "on": true }), json!({ "cmd": "hangup", "call": "C1" })]);
+        r.say("wa", call("ended", false));
+        assert!(r.app.call.is_none());
+        r.say("wa", call("ringing", true));
+        r.keys("c");
+        assert_eq!(calls(&mut r), [json!({ "cmd": "answer", "call": "C1" })]);
+    }
+
+    #[test]
     fn a_search_is_for_the_account_picked_with_a() {
         let (app, hub) = window(vec![account("t1", Net::Telegram), account("t2", Net::Telegram)]);
         hub.set_read_timeout(Some(Duration::from_millis(50))).unwrap();

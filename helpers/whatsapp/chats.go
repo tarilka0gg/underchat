@@ -38,7 +38,7 @@ func ctx15() (context.Context, context.CancelFunc) {
 func (a *app) canon(j types.JID) types.JID {
 	j = j.ToNonAD()
 	if j.Server == types.HiddenUserServer {
-		if cli := a.client(); cli != nil {
+		if cli := a.client(); cli != nil && cli.Store.LIDs != nil {
 			ctx, cancel := ctx15()
 			pn, err := cli.Store.LIDs.GetPNForLID(ctx, j)
 			cancel()
@@ -77,7 +77,7 @@ func (a *app) personName(jid string) string {
 	if err != nil {
 		return jid
 	}
-	if cli := a.client(); cli != nil {
+	if cli := a.client(); cli != nil && cli.Store.Contacts != nil { // nil until linked
 		ctx, cancel := ctx15()
 		c, err := cli.Store.Contacts.GetContact(ctx, j)
 		cancel()

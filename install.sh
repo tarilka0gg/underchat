@@ -25,7 +25,7 @@ cmake --build "$src/target/tgcall" >/dev/null
 cp "$src/target/tgcall/uc-tgcall" "$src/target/release/uc-tgcall"
 
 mkdir -p "$dest"
-for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp uc-reddit uc-viber; do
+for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp uc-wavoice uc-reddit uc-viber; do
     # copy then rename, so a running chat keeps its old file
     cp "target/release/$f" "$dest/.$f.new"
     mv -f "$dest/.$f.new" "$dest/$f"

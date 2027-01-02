@@ -58,7 +58,9 @@ zoom and the Game of Life, drawn with ffmpeg. Taken in Ghostty.</sub>
   video stickers and GIFs play. A picker (`s`) for emoji, stickers, GIFs and
   Discord server emoji.
 - **Calls.** Telegram one-to-one voice and video calls; Discord DM calls and
-  voice channels, with video and watching others' screens. A call view shows
+  voice channels, with video and watching others' screens; WhatsApp voice
+  calls with one person (new: tell us how yours went; group and video calls
+  ring on the phone). A call view shows
   who is in the call, who talks, mic and sound, and lets you pick devices.
   Noise (fans, keys, the room) is taken out of your microphone; `n` in the
   call view goes one further and removes other people near you too, keeping
@@ -92,7 +94,7 @@ for every window you open.
 | `uc-telegram` | C | [TDLib](https://github.com/tdlib/td) (built by `install.sh`, pinned) |
 | `uc-tgcall` | C++ | [tgcalls](https://github.com/TelegramMessenger/tgcalls) over tg_owt (WebRTC) |
 | `uc-tgs` | C | rlottie (animated stickers) |
-| `uc-whatsapp` | Go | [whatsmeow](https://github.com/tulir/whatsmeow) |
+| `uc-whatsapp`, `uc-wavoice` | Go, C | [whatsmeow](https://github.com/tulir/whatsmeow); calls: [meowcaller](https://github.com/purpshell/meowcaller) (a copy is in `helpers/whatsapp/meowcaller`), microphone and speakers in C |
 | `uc-reddit` | Go | Reddit's Matrix chat server |
 | `uc-viber` | Go | the protocol as [Nova](https://github.com/damjankakak3/nova) found it out (see [NOTICE](helpers/viber/NOTICE)) |
 | `uc-discord`, `uc-dcvoice` | C | libcurl; [libdave](https://github.com/discord/libdave), Opus, libsodium, FFmpeg for calls; microphone: [RNNoise](https://github.com/xiph/rnnoise), [VoxLock](https://github.com/arbazsiddiqui/voxlock) on ONNX Runtime |
@@ -112,12 +114,12 @@ system:
 - `underchat-<version>-linux-x86_64-musl.tar.xz`: musl (Alpine, Void musl,
   Chimera).
 
-Both need a CPU from 2013 on (x86-64-v3), the ALSA library (`libasound.so.2`;
+Both need a CPU from about 2009 on (x86-64-v2), the ALSA library (`libasound.so.2`;
 `alsa-lib` on Alpine; desktops have it) and PulseAudio or PipeWire for sound.
 
 ```sh
-tar xf underchat-0.4.0-linux-x86_64.tar.xz
-underchat-0.4.0-linux-x86_64/install.sh
+tar xf underchat-0.5.0-linux-x86_64.tar.xz
+underchat-0.5.0-linux-x86_64/install.sh
 chat
 ```
 
@@ -137,6 +139,11 @@ Linux only. You need:
   font (emoji pictures), Python 3 with GTK 4 and WebKitGTK (only for a Discord
   captcha)
 
+Arch has all but two of them in its repositories: `pacman -S --needed rust go
+base-devel cmake ninja gperf git curl yyjson opus rnnoise libsodium libpulse
+ffmpeg pango noto-fonts-emoji`, and from the AUR `rlottie` and
+`libtg_owt-git`.
+
 ```sh
 ./install.sh
 ~/.local/lib/underchat/chat
@@ -151,8 +158,7 @@ which takes a while; later runs reuse them.
 helpers against stand-ins for Telegram and Discord, with memory checks) run
 without an account.
 
-The release build targets x86-64-v3 (Haswell and newer, 2013+): see
-`.cargo/config.toml`. `release/make.sh` builds the release archive in an
+The build targets x86-64-v2 (about 2009 and newer): see `.cargo/config.toml`. `release/make.sh` builds the release archive in an
 Ubuntu 24.04 container (podman); `FLAVOR=musl release/make.sh` the musl one in
 Alpine 3.24.
 
@@ -302,4 +308,5 @@ helpful agent, not a wall: a program that runs as you can read your files.
 
 MIT, see [LICENSE](LICENSE). The libraries it builds against keep their own
 licences (TDLib: Boost; tgcalls: LGPL-3.0; whatsmeow: MPL-2.0; libdave: MIT).
+WhatsApp calls are [meowcaller](helpers/whatsapp/meowcaller/LICENSE) by Rajeh Taher (MIT).
 The Viber helper is a port of Nova's protocol code (MIT).

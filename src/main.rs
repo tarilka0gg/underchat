@@ -1136,13 +1136,14 @@ impl App {
                 let ok = match ch.net {
                     Net::Telegram => ch.parent.is_none() && !ch.id.starts_with('-') && ch.id.parse::<i64>().is_ok(),
                     Net::Discord => ch.voice || (ch.parent.is_none() && !ch.id.starts_with('g')),
-                    Net::WhatsApp | Net::Reddit | Net::Viber => false,
+                    Net::WhatsApp => ch.id.ends_with("@s.whatsapp.net") || ch.id.ends_with("@lid"),
+                    Net::Reddit | Net::Viber => false,
                 };
                 if !ok {
                     self.say(match ch.net {
                         Net::Telegram => "calls go to one person: open their chat",
                         Net::Discord => "calls: DMs, group DMs and 🔊 voice channels",
-                        Net::WhatsApp => "WhatsApp calls aren't possible here",
+                        Net::WhatsApp => "WhatsApp calls go to one person here: open their chat",
                         Net::Reddit => "Reddit has no calls",
                         Net::Viber => "Viber calls aren't possible here: the phone rings",
                     });

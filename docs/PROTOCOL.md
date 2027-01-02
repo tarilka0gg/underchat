@@ -369,6 +369,21 @@ window used last, unless the chat is open in one with the keyboard or the messag
 is older than 5 minutes. That window shows it over D-Bus
 (org.freedesktop.Notifications), see src/notify.rs.
 
+## v28: WhatsApp calls (2027-01-02)
+
+The commands and events of v12, v14 and v26, for a person's chat (voice only).
+Group and video calls, and a second call during one, are left alone: they ring
+on the phone. `reason` may also be `no answer` (after a minute),
+`answered on another device` and `declined on another device`; `call` of an
+outgoing call is `out-…`. `connecting` turns `active` with the first sound from
+the other side; ours goes out from `connecting` on.
+
+The call is in uc-whatsapp (meowcaller, copied into helpers/whatsapp/meowcaller
+by get-meowcaller.sh, on the same whatsmeow as the chats). Microphone and
+speakers are `uc-wavoice` (C, PulseAudio, helpers/common/voice.h), started when
+the call is answered; its pipes and lines are described at the top of
+helpers/whatsapp/sound/uc-wavoice.c.
+
 ## Reddit (uc-reddit, 2026-12-29)
 
 - Reddit's chat is a Matrix server (matrix.redditspace.com). The chat page of

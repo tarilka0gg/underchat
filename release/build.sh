@@ -128,7 +128,7 @@ name=underchat-$version-linux-x86_64
 $musl && name=$name-musl
 D=/cache/$name
 rm -rf "$D" && mkdir -p "$D/lib" "$D/tools/fonts" "$D/licenses"
-for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp uc-reddit uc-viber; do
+for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp uc-wavoice uc-reddit uc-viber; do
     install -m755 $O/$f "$D/$f"
 done
 install -m755 helpers/discord/uc-captcha "$D/uc-captcha"
@@ -168,7 +168,7 @@ for f in "$D"/chat "$D"/uc-*; do
 done
 for f in "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pango-view "$D"/voxlock/*.so; do patchelf --set-rpath '$ORIGIN/../lib' "$f"; done
 for f in "$D"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$f"; done
-strip --strip-unneeded "$D"/lib/*.so* "$D"/chat "$D"/uc-telegram "$D"/uc-tgs "$D"/uc-tgcall "$D"/uc-discord "$D"/uc-dcvoice 2>/dev/null || true
+strip --strip-unneeded "$D"/lib/*.so* "$D"/chat "$D"/uc-telegram "$D"/uc-tgs "$D"/uc-tgcall "$D"/uc-discord "$D"/uc-dcvoice "$D"/uc-wavoice 2>/dev/null || true
 
 # licences of what is inside
 cp LICENSE "$D/licenses/underchat.txt"
@@ -202,6 +202,7 @@ cp "$voxlock/LICENSE" "$D/licenses/onnxruntime.txt"
 cp "$voxlock/ThirdPartyNotices.txt" "$D/licenses/onnxruntime-third-party.txt"
 go_mod=$(go env GOMODCACHE)
 cp "$go_mod"/go.mau.fi/whatsmeow@*/LICENSE "$D/licenses/whatsmeow.txt" 2>/dev/null || true
+cp helpers/whatsapp/meowcaller/LICENSE "$D/licenses/meowcaller.txt"
 install -m755 release/install.sh "$D/install.sh"
 cp README.md "$D/"
 

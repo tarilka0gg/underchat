@@ -1,5 +1,5 @@
 // uc-whatsapp: the WhatsApp helper for underchat: login, chats, messages,
-// pictures, reactions, typing. See docs/PROTOCOL.md.
+// pictures, reactions, typing, calls. See docs/PROTOCOL.md.
 package main
 
 import (
@@ -104,6 +104,8 @@ type app struct {
 	watched   map[string]bool
 	online    bool
 	presences int
+
+	calls calls
 }
 
 func (a *app) dbPath() string { return filepath.Join(a.dir, "wa.db") }
@@ -122,6 +124,8 @@ func (a *app) open(ctx context.Context) error {
 	}
 	cli := whatsmeow.NewClient(d, a.log.Sub("Client"))
 	cli.AddEventHandler(a.handle)
+	a.calls.a = a
+	a.calls.hook(cli) // after ours: it looks at a call once we know who calls
 	a.cont, a.dev, a.cli = c, d, cli
 	a.ready = false
 	return nil
@@ -161,6 +165,8 @@ func (a *app) handle(evt any) {
 		a.onUnavailable(e)
 	case *events.HistorySync:
 		a.onHistory(e.Data)
+	case *events.CallOffer:
+		a.onCallOffer(e)
 	case *events.ChatPresence:
 		a.onChatPresence(e)
 	case *events.Presence:
@@ -318,6 +324,7 @@ func (a *app) runLogin(cli *whatsmeow.Client, method, phone string) {
 }
 
 func (a *app) logout() {
+	a.calls.hangup()
 	if cli := a.client(); cli != nil && cli.Store.ID != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := cli.Logout(ctx); err != nil {
@@ -354,6 +361,12 @@ type command struct {
 	Query   string `json:"query"`
 	// people picked with @: the text put in the line, and who
 	Mentions []mention `json:"mentions"`
+	// calls: devices, and how the microphone is cleaned
+	Input  string `json:"input"`
+	Output string `json:"output"`
+	Mode   string `json:"mode"`
+	Sample string `json:"sample"`
+	Learn  bool   `json:"learn"`
 }
 
 func main() {
@@ -369,6 +382,8 @@ func main() {
 	a := &app{dir: dir, log: errLog{mod: "uc-whatsapp", mu: &sync.Mutex{}},
 		asked: map[string]bool{}, requested: map[string]string{}, fetching: map[string]bool{}, noPicture: map[string]bool{},
 		watched: map[string]bool{}}
+	a.calls.a = a
+	a.calls.conf.voice = "noise"
 	st, err := openDB(dir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "chat store:", err)
@@ -460,9 +475,24 @@ func main() {
 			a.cmdInfo(c.Chat)
 		case "members":
 			go a.cmdMembers(c.Chat, c.Query)
+		case "call":
+			go a.calls.call(c.Chat)
+		case "answer":
+			go a.calls.answer()
+		case "hangup":
+			go a.calls.hangup()
+		case "mute":
+			a.calls.mute(c.On == nil || *c.On)
+		case "deafen":
+			a.calls.deafen(c.On == nil || *c.On)
+		case "call_devices":
+			a.calls.devices(c.Input, c.Output)
+		case "call_voice":
+			a.calls.voice(c.Mode, c.Sample, c.Learn)
 		case "stickers", "sticker_set", "custom_emoji":
 			// not on WhatsApp (the picker stays empty)
 		case "quit":
+			a.calls.hangup()
 			if cli := a.client(); cli != nil {
 				cli.Disconnect()
 			}
@@ -471,6 +501,7 @@ func main() {
 			a.log.Infof("unknown cmd %q", c.Cmd)
 		}
 	}
+	a.calls.hangup()
 	if cli := a.client(); cli != nil {
 		cli.Disconnect()
 	}
