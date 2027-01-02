@@ -37,6 +37,25 @@ if ! done_ yyjson; then
     mark yyjson
 fi
 
+# curl with WebSockets, for Discord: Ubuntu 24.04's is built without them, and
+# then neither the QR login nor the chats work (Alpine's has them)
+CURL=8.23.0
+CURL_SHA512=69cf0feafdc79fbad007cf2fc977b777ce6ccb05d01afd17b5a42f8bedbfcc342fc3a48193faa7f3eafe6800cd7d07948916e8733db1b9de60287ed06219b840
+if ! $musl && ! done_ curl; then
+    cd /cache/src && rm -rf curl-$CURL
+    curl -fsSLO https://curl.se/download/curl-$CURL.tar.xz
+    echo "$CURL_SHA512  curl-$CURL.tar.xz" | sha512sum -c --quiet
+    tar xf curl-$CURL.tar.xz && cd curl-$CURL
+    { ./configure --prefix=$P --disable-static --enable-versioned-symbols --enable-websockets \
+        --with-openssl --with-nghttp2 --with-zlib --with-brotli --with-zstd --without-libpsl --without-libidn2 \
+        --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt --with-ca-path=/etc/ssl/certs \
+        --disable-ldap --disable-ldaps --disable-manual --disable-docs \
+        --disable-dict --disable-file --disable-ftp --disable-gopher --disable-imap --disable-mqtt --disable-pop3 \
+        --disable-rtsp --disable-smb --disable-smtp --disable-telnet --disable-tftp \
+        && make -j "$jobs" && make install; } > /cache/curl.log 2>&1 || { tail -20 /cache/curl.log; exit 1; }
+    mark curl
+fi
+
 # rnnoise (BSD-3), static, as Telegram Desktop builds it
 if ! done_ rnnoise; then
     cd /cache/src && rm -rf rnnoise
@@ -114,6 +133,7 @@ for f in chat uc-telegram uc-tgs uc-tgcall uc-discord uc-dcvoice uc-whatsapp uc-
 done
 install -m755 helpers/discord/uc-captcha "$D/uc-captcha"
 cp -L "$tdlib"/lib/libtdjson.so.* "$D/lib/"
+$musl || cp -L $P/lib/libcurl.so.4 "$D/lib/" # ours, before bundle() finds the system's
 install -m755 /usr/bin/ffmpeg /usr/bin/ffprobe /usr/bin/pango-view "$D/tools/"
 cp "$(find /usr/share/fonts -name NotoColorEmoji.ttf | head -1)" "$D/tools/fonts/"
 cat > "$D/tools/fonts.conf" <<'EOF'
@@ -173,6 +193,7 @@ cp "/cache/build/src/td-"*/LICENSE_1_0.txt "$D/licenses/tdlib.txt" 2>/dev/null |
 cp $TGCALLS_DIR/LICENSE "$D/licenses/tgcalls.txt" 2>/dev/null || true
 cp /cache/src/tg_owt/LICENSE "$D/licenses/tg_owt.txt" 2>/dev/null || true
 cp /cache/src/rnnoise/COPYING "$D/licenses/rnnoise.txt" 2>/dev/null || true
+cp /cache/src/curl-$CURL/COPYING "$D/licenses/curl.txt" 2>/dev/null || true
 cp /cache/src/yyjson/LICENSE "$D/licenses/yyjson.txt" 2>/dev/null || true
 cp /cache/build/src/libdave/LICENSE "$D/licenses/libdave.txt" 2>/dev/null || true
 cp /cache/build/src/mlspp/LICENSE "$D/licenses/mlspp.txt" 2>/dev/null || true
@@ -189,6 +210,14 @@ for f in "$D"/chat "$D"/uc-* "$D"/tools/ffmpeg "$D"/tools/ffprobe "$D"/tools/pan
     file "$f" | grep -q 'ELF.*dynamic' || continue
     if ldd "$f" 2>&1 | grep -Eq 'not found|Error loading'; then echo "MISSING for $f:"; ldd "$f" 2>&1 | grep -E 'not found|Error loading'; exit 1; fi
 done
+# and the curl inside speaks WebSocket (Discord's login and chats need it)
+LD_LIBRARY_PATH=$D/lib python3 - <<'EOF'
+import ctypes
+c = ctypes.CDLL("libcurl.so.4")
+c.curl_url.restype = ctypes.c_void_p
+if c.curl_url_set(ctypes.c_void_p(c.curl_url()), 0, b"wss://discord.com/", 0):
+    raise SystemExit("the bundled libcurl has no WebSockets: Discord would not work")
+EOF
 $musl || echo "needs glibc $(for f in "$D"/chat "$D"/uc-* "$D"/lib/*.so* "$D"/voxlock/*.so "$D"/tools/*; do objdump -T "$f" 2>/dev/null; done | grep -o 'GLIBC_[0-9.]*' | sort -V | uniq | tail -1)"
 cd /cache && tar cf - "$name" | xz -T0 -9 > "/out/$name.tar.xz"
 (cd /out && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")

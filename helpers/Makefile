@@ -20,6 +20,8 @@ $(OUT)/uc-telegram: telegram/uc-telegram.c telegram/tgchats.c telegram/tgchats.h
 
 $(OUT)/uc-discord: discord/uc-discord.c discord/dcchat.c discord/dccall.c discord/dc.h common/uc.c common/uc.h
 	@mkdir -p $(OUT)
+	@p=$$(pkg-config --variable=supported_protocols libcurl) || exit 0; case "$$p" in *[Ww][Ss][Ss]*) ;; \
+		*) echo "this libcurl has no WebSockets (wss), Discord needs them: use curl 8.11 or newer" >&2; exit 1 ;; esac
 	$(CC) $(CFLAGS) -o $@ discord/uc-discord.c discord/dcchat.c discord/dccall.c common/uc.c -lcurl -lcrypto -lyyjson -lpthread
 
 # animated Telegram stickers (rlottie)

@@ -130,7 +130,7 @@ system's Python 3 with GTK 4 and WebKitGTK.
 Linux only. You need:
 
 - Rust 1.88+, Go 1.27+, a C and C++ compiler, CMake, Ninja, gperf, git, curl
-- libraries: OpenSSL, zlib, yyjson, libcurl, Opus, RNNoise, libsodium, PulseAudio
+- libraries: OpenSSL, zlib, yyjson, libcurl with WebSockets (8.11+), Opus, RNNoise, libsodium, PulseAudio
   (or PipeWire's pulse layer), FFmpeg (libavcodec, libavutil, libswscale),
   rlottie, tg_owt (Telegram Desktop's WebRTC)
 - at run time: `ffmpeg` and `ffprobe`, `pango-view` and the Noto Color Emoji
